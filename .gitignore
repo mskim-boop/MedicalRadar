@@ -3,3 +3,4 @@
 __pycache__/
 *.py[cod]
 /validation/samples/
+/build/

@@ -1,83 +1,56 @@
 # MedicalRadar 에이전트 인수인계
 
-2026-12-03 · COM3 천장형 · `medicalradar-com3-preview-1`
+2026-12-03 · `gui-parity-cpp-1` · 기준 GUI Windows 병상 모니터 v0.1.36
 
-**다음 작업은 누워 있는 사람을 빈 침대로 판정하는 첫 프레임을 찾아 Windows 판정과 맞추는 것이다.** 180초 연속 재실 샘플에서 펌웨어 후보는 GUI와 1,706/1,800프레임의 재실 상태가 달랐다. 심박·호흡이 한 번도 나오지 않았고 낙상 오경보가 4번 있었다. COM3에는 이 후보를 설치하지 않았다.
+**다음 에이전트는 [processor.hpp](firmware/gui_parity/processor.hpp)의 `hrs::Processor::process_packet`에서 시작한다.** 이 C++ 코드가 원본 TI UART 패킷과 설치 당시 빈방 기준을 받아 심박·호흡의 1분 평균, 침대 재실, 낙상 의심을 프레임마다 계산한다. PC 재생에서 GUI와 네 값이 같은 프레임에 나왔다. 이번 인수 범위에는 소스, Windows 실행본, ESP32 Xtensa용 정적 라이브러리가 있다.
 
-## 다음 에이전트가 바로 실행할 명령
+## 즉시 재현
 
-이 PC의 PowerShell에서 실행한다. 세 검증 모두 USB나 실행 중인 병상 모니터를 사용하지 않는다.
+프로젝트 루트에서 실행한다. 수집 중인 장치와 COM 포트를 열 필요가 없다.
 
 ```powershell
 Set-Location 'C:\Users\JCOMS_Lab2\orca\projects\MedicalRadar'
-git status --short --branch
-python -B validation/verify.py --samples-only
-python -B validation/verify_gui.py
-python -B validation/verify.py --check-preview
-python -B validation/verify.py --require-gui-match
+python -B validation/gui_parity.py verify
+python -B validation/verify_gui_parity_gaps.py
 ```
 
-| 명령 | 인수 시 기대 결과 | 용도 |
-|---|---|---|
-| `--samples-only` | 종료 0, 5건 3,080프레임 | 파일별 SHA-256과 원신호·CSV 프레임 연결 검사 |
-| `verify_gui.py` | 종료 0, 5건 모두 일치 | 포함된 Windows 기준 코드로 원신호에서 네 값을 다시 계산 |
-| `--check-preview` | 종료 0, 천장형 4건 | 리팩토링 전 후보와 프레임별 출력이 같은지 확인 |
-| `--require-gui-match` | **현재 종료 1** | 천장형 4건에서 GUI와 다른 필드나 프레임이 하나라도 있으면 실패 |
+첫 명령은 C++를 빌드하고 실측 5건의 저장 기준값과 모든 프레임을 비교한다. 정상 종료는 0이며 네 항목의 `differences`는 각각 0이다. 두 번째 명령은 같은 실측 신호에서 짧은 누락과 긴 단절, 32비트 프레임 번호 순환이 있을 때에도 GUI와 같은 시점에 값을 유지하거나 비우는지 검증한다. Python 의존성은 `validation/requirements-gui.txt`다. Windows 검증 환경은 Python 3.14, GNU g++ 13이다.
 
-구현을 의도적으로 고치면 `--check-preview`는 달라질 수 있다. 새 결과는 기존 기준 파일을 덮어쓰기 전에 `--require-gui-match`의 항목별 차이와 함께 변경 보고서에 남긴다. `preview_baseline.json`은 과거 후보의 지문이고 `samples/*/reference.csv`가 GUI 비교 기준이다.
-
-검증 PC는 Windows x64, Python 3.14.5, GNU g++ 13 계열, PlatformIO Core 6.2.0을 사용했다. 기본 C++ 검증은 Python 표준 라이브러리와 g++만 사용한다. `CXX`로 컴파일러 실행 파일을 지정할 수 있다. GUI 기준 재생에 쓰는 패키지는 `python -m pip install -r validation/requirements-gui.txt`로 설치한다. ESP32 이미지 빌드는 다음과 같다.
+한 기록의 결과만 출력하는 방법은 아래와 같다. 정답 CSV가 없는 새 기록도 `metadata.json`, `background_initial/`, `uart.bin`이 있으면 처리한다. 네 출력에 프레임 번호를 붙인 CSV가 표준 출력에 나온다. 빈 생체값은 공란, 재실은 `present/empty/unknown`, 낙상은 해당 프레임에서 0 또는 1이다.
 
 ```powershell
-python -m pip install platformio==6.2.0
-python -m platformio run --project-dir firmware
+python -B validation/gui_parity.py --exe releases/gui-parity-cpp-1/hrs-gui-parity.exe run validation/samples/lying_forward
 ```
 
-새 Orca 워크트리에서도 실측 파일을 다시 복사할 필요가 없다. 그 워크트리에서 아래 환경변수를 설정하고 동일한 검증 명령을 실행한다. 원신호·학습 기준·프레임별 생체값은 이 PC의 지정 폴더에만 보관한다.
+별도 Windows GUI 원본 기록을 검증할 때에는 `python -B validation/gui_parity.py verify-record <기록폴더>`를 사용한다. `frame_times.csv`의 실제 프레임과 시간을 이용해 고정한 GUI 코드를 독립적으로 실행하고 C++ 출력과 비교한다. 새 Orca 워크트리에서는 `$env:MEDICALRADAR_SAMPLES = 'C:\Users\JCOMS_Lab2\orca\projects\MedicalRadar\validation\samples'`로 로컬 실측 폴더를 공유할 수 있다.
 
-```powershell
-$env:MEDICALRADAR_SAMPLES = 'C:\Users\JCOMS_Lab2\orca\projects\MedicalRadar\validation\samples'
-```
+## 무엇이 같았는가
 
-## 원신호 샘플과 정답의 의미
+비교 기준은 네 항목의 **프레임 번호, 공란 여부, 재실 상태, 낙상 이벤트, 반올림 전의 심박·호흡 평균값**이다. 샘플의 출력 CSV는 검증기만 읽는다. C++ 실행본의 입력은 미리 준비한 설치 프로필 한 개와 `uart.bin` 두 파일이다. 설치 프로필 생성은 기록의 빈방 기준과 센서의 기하·채널 설정만 사용한다.
 
-원천은 `D:\HRS\통합모니터\captures\monitor\2026`이다. 각 기록의 **첫 완전한 프레임부터** 10 Hz 흐름을 연속으로 잘랐다. 아래 5개 구간에서 건너뛴 프레임 번호는 0개다. 매 폴더의 `uart.bin`에는 점군과 전체 I/Q가 들어 있고, `background_initial`에는 그 기록의 GUI 시작 기준이 있다. `metadata.json`에는 설치·레이더 설정, `reference.csv`에는 프레임 번호, 샘플 상대초, 실제 수집 경과초, GUI 재실·심박·호흡·낙상 이벤트가 있다. CSV 공란은 그 시점에 값을 출력하지 않았다는 뜻이다.
+| 검증 구간 | 프레임 수 | GUI와 C++ 결과 |
+|---|---:|---|
+| 빈 침대 2건, 연속 재실, 침대 왼쪽 기립, 왼쪽 바닥 낙상 | 3,080 | 네 항목 모두 불일치 0 |
+| 위 샘플을 만들 때 사용하지 않은 원본 기록 6건 | 17,548 | 네 항목 모두 불일치 0 |
+| 13:49:37 연속 재실 원본 전체 | 3,705 | 심박 2,196, 호흡 2,716프레임 출력. 경보 0. 첫 1,800프레임은 위 샘플에 포함 |
+| 누락·순환 회귀 시험 | 1,785 | 네 항목 모두 불일치 0. 측정이 사라진 시점도 일치 |
 
-| 샘플 | 원본 폴더 이름 | 프레임 / 구간 길이 | 현장 상황과 쓰임 |
-|---|---|---:|---|
-| `empty_forward` | `20261203140433_075459` | 220 / 21.900초 | 빈 침대. 전방 구역 학습 입력 |
-| `empty_centered` | `20261203151210_471524` | 520 / 51.902초 | 빈 침대. 중앙 구역 학습 입력 |
-| `lying_forward` | `20261203134937_820026` | 1,800 / 179.910초 | 처음부터 끝까지 누워 있음. 60초 이후 출력과 오경보 검증 |
-| `standing_left` | `20261203154204_323739` | 240 / 23.892초 | 침대 왼쪽 옆에 약 5초 서 있던 시험. 정확한 기립 시작·종료 프레임은 미표기 |
-| `fall_left_wall` | `20261125154252_714757` | 300 / 29.900초 | 수집 약 5초부터 왼쪽 바닥 낙상. 벽 설치에서 GUI가 14.309초에 경보 1건 |
+누운 샘플에서 첫 재실은 수집 경과 13.365초, 첫 호흡은 73.372초, 첫 심박은 79.367초다. 벽 설치 왼쪽 바닥 낙상 경보는 14.309초다. 현장 낙상 민감도를 확인하려면 천장 설치에서 실제 낙상이라고 표시한 독립 기록이 추가로 필요하다. 각 원본 기록의 시각과 결과는 [CHG-0002](reports/CHG-0002.md)에 있다.
 
-천장 설치는 2.9 m, 수직 하향, 침대 0.3 m다. Y구역이 전방 0~1.9 m와 중앙 −0.8~0.8 m로 달라 재생기도 해당 구역별로 빌드한다. **배포용 후보 이미지의 기본값은 중앙 구역**이다. 벽 기록은 1.3 m, 하향 60°라 천장 후보와 비교하지 않는다. 이 묶음에는 실제 천장 낙상 양성 시험이 없다. 두 빈방 샘플은 각 후보의 학습에도 쓰였으므로 독립적인 공실 성능을 계산할 수 없다.
+## 소스와 장치 이식
 
-GUI는 기록 당시의 설치 기준을 읽고, 펌웨어 후보는 같은 설치의 빈방 샘플로 별도 학습한 NVS 기준을 읽는다. 원신호는 같지만 기준 생성 방식까지 일치시키지는 않았다. 수치가 달라지는 원인을 찾을 때 학습 차이도 함께 조사한다. 메타데이터와 펌웨어 헤더에 적힌 레이더 프로필 해시도 서로 다르므로 동일한 현장 설정이라고 가정하지 않는다.
+| 파일 | 담당 처리 |
+|---|---|
+| [processor.cpp](firmware/gui_parity/processor.cpp) | 한 패킷에서 12가상채널 I/Q와 점군을 읽어 재실·낙상·생체 계산을 순서대로 실행 |
+| [spatial.cpp](firmware/gui_parity/spatial.cpp) | 20프레임 I/Q 변동과 5프레임 빔 파워, 침대 높이 후보의 지속·재획득, 3초 재실, 기립 시 낙상 억제 |
+| [empty_power_fall.c](firmware/src/empty_power_fall.c) | 공실일 때 원본 바닥 반사파워 변화를 5초간 대조하고 경보 프레임 계산 |
+| [vitals.cpp](firmware/gui_parity/vitals.cpp) | 재실 중 400프레임 위상 이력, 채널 선정, 짧은 공백 보간, 유효 후보 추적, 60초 이동평균과 미출력 처리 |
+| [spectrum.cpp](firmware/gui_parity/spectrum.cpp) | 대역 필터, VMD 호흡 후보, 호흡 고조파를 제외한 심박 스펙트럼 후보 |
+| [gui_parity.py](validation/gui_parity.py) | 프로필 변환, PC·Xtensa 컴파일, 저장 기록 대조 |
+| [replay.cpp](firmware/gui_parity/replay.cpp) | PC에서 정적 프로필과 UART 파일을 읽는 명령행 진입점 |
 
-## 이번 재생에서 나온 값
+`python -B validation/gui_parity.py build-esp-library`는 동일 계산 소스를 Xtensa용으로 컴파일한다. 산출물은 `libhrs-gui-parity-esp32.a`다. 현재 구현은 재실 시 원본 이력만 `33 × 12 × 400 × 4 = 633,600 B`를 요구하고 여기에 빔 파워 배열, VMD·FFT 작업 공간이 추가된다. COM3의 빌드 기준 데이터 RAM은 327,680 B다. **이 버전의 검증 범위는 PC에서의 출력 동등성과 Xtensa 컴파일까지다. COM3 단독 실행과 플래시는 보류 상태다.**
 
-아래 숫자는 샘플의 **불일치 프레임 수**다. 미확정·공실·재실은 각각 구분했고, 심박·호흡은 미출력 여부와 0.1 단위의 값을 모두 비교했다. 낙상은 알람 발생 프레임 단위로 비교했다.
+다음 리팩토링은 `gui_parity` 코드의 저장 구조를 바꿀 때마다 동일성 검사를 반복한다. 12채널 경로 선택, 짧은 누락에서의 분수 I/Q 보간, 낙상 프레임, 출력 공란까지 보존한다. 장치에서 쓸 빈방 학습·NVS 입력은 현재 `Profile`이 받는 기준과 값이 일치해야 한다. 이후 보드에 링크할 때에는 실제 최대 힙, 스택, 프레임 처리시간과 10 Hz 연속 수신을 측정한다. 사용자가 지정한 대상은 COM3 한 대다.
 
-| 샘플 | 심박 | 호흡 | 재실 | 낙상 |
-|---|---:|---:|---:|---:|
-| `empty_forward` | 0 | 0 | 160 | 0 |
-| `empty_centered` | 0 | 0 | 334 | 0 |
-| `lying_forward` | 811 | 951 | 1,706 | 4 |
-| `standing_left` | 0 | 0 | 170 | 0 |
-
-`lying_forward`에서 GUI의 첫 재실은 수집 경과 **13.365초**, 첫 호흡은 **73.372초**, 첫 심박은 **79.367초**다. 후보에서 두 생체값은 모두 공란이다. GUI 낙상은 0건이고 후보의 오경보는 **47.369, 119.870, 143.874, 166.376초**다. 디버깅할 때 `reference.csv`의 `capture_elapsed_s`로 찾는다. `sample_s`는 첫 패킷을 0초로 잡아서 위 시간과 약 2.468초 차이가 난다.
-
-## 코드에서 볼 곳과 작업 순서
-
-1. **재실을 먼저 맞춘다.** `reference_gui/combined/bed_monitor_core.py`의 `CeilingBedEcho`, `BedMonitorEngine`과 `firmware/src/patient_core.c`의 `pm_step`, `firmware/src/server_empty.h`의 `ServerEmpty::measure`를 비교한다. 첫 재실 전후의 침대 안 거리 후보, I/Q 움직임, 상태 전환을 동일한 프레임 번호로 대조한다. 빈 침대 두 건과 왼쪽 기립도 함께 재생해, 재실 유지 시간을 늘려 생긴 오판을 확인한다.
-2. **재실이 일치한 구간에서 생체값을 비교한다.** GUI 쪽은 `bed_vitals.py`, `waveform_vitals.py`, `minute_average.py`다. 펌웨어는 `pm_step`과 `ServerEmpty::average`다. 재실 진입 때부터 후보를 모으고 60초 연속 재실 후 최근 1분 평균을 1초마다 갱신하는 흐름을 유지한다. 원 추정값이 사라졌는지, 재실 초기화 때문에 평균이 비었는지 따로 센다. GUI의 12개 가상채널 후보 선택과 후보의 4채널 생체 처리 차이가 남아 있다.
-3. **낙상은 시각까지 비교한다.** GUI `raw_floor_power.py`와 후보 `empty_power_fall.c`, `bed_fall.cpp`의 기립 확인을 본다. 공실 시 원본 바닥 반사파워의 5초 변화와 1~2 m 기립 증거를 프레임별로 대조한다. 왼쪽 기립·연속 재실의 오경보와 실제 낙상 누락을 별도로 기록한다. 천장 설치에서 시각이 확인된 낙상 기록을 확보하면 독립 샘플로 추가한다.
-4. **메모리 절약 전후에 같은 샘플을 돌린다.** 기존 구조를 바꾸기 전 `--check-preview`로 시작점을 확인하고, 변경 후 `--require-gui-match`의 네 항목과 빌드 크기를 기록한다. 호스트 재생은 실제 펌웨어의 판정 소스를 사용하고 NVS만 메모리로 모사한다. ESP32 실기 힙 여유, UART 부하, 재부팅 후 영속성은 별도 실기 검증 항목이다.
-5. **마무리 기록.** 변경한 함수, 샘플별 전후 수치, 아직 재현되지 않은 조건, 빌드 결과를 다음 `reports/CHG-NNNN.md`에 남기고 `CHANGELOG.md`와 `FINAL.md`를 갱신한다. 사용자가 정한 범위는 COM3 단독, GUI 불일치 후보 설치 보류다. 이번 작업은 오프라인 리팩토링·검증이다.
-
-## 서버와 빈방 학습 계약
-
-`server/server_empty_monitor.py`는 해당 펌웨어의 `BM1` 메시지에서 CRC를 검증해 심박, 호흡, 재실, 낙상 의심을 JSONL로 출력한다. `-1`은 `null`로 표출한다. 낙상 값은 그 프레임에서 발생한 이벤트다. `status`는 조회, `empty <32자리 소문자 16진 요청 ID>`는 빈방 학습 지시다. 요청 후 정상 입력 80프레임을 기다리고 100프레임 동안 학습한다. 완료 기준은 NVS에 저장한다. 서버는 심박·호흡을 재연산하지 않는다.
-
-소스와 이미지 버전은 [FINAL.md](FINAL.md), 검증 명령의 실행 결과와 복원 방법은 [CHG-0001](reports/CHG-0001.md), 샘플별 파일 체크섬은 [index.json](validation/index.json)에 있다.
+이전 4채널 시험 후보는 태그 `fw/medicalradar-com3-preview-1`과 `firmware/src/server_empty.h`에 보존했다. 해당 후보의 불일치 수치는 [이전 검증 보고서](reports/CHG-0001.md)에 있다.
