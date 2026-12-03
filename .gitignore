@@ -1,0 +1,5 @@
+/.venv/
+/firmware/.pio/
+__pycache__/
+*.py[cod]
+/validation/samples/

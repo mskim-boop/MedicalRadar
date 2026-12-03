@@ -1,0 +1,8 @@
+* text=auto
+*.md text eol=lf
+*.json text eol=lf
+*.bin binary
+# Retain the supplied source snapshots byte for byte, including their line endings.
+reference_gui/** -text
+firmware/src/** -text
+firmware/partitions.csv -text

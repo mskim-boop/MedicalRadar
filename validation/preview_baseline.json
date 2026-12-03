@@ -1,0 +1,103 @@
+{
+  "empty_forward": {
+    "frames": 220,
+    "diff": {
+      "heart": 0,
+      "respiration": 0,
+      "presence": 160,
+      "fall": 0
+    },
+    "hr_rr_available": {
+      "gui": [
+        0,
+        0
+      ],
+      "firmware": [
+        0,
+        0
+      ]
+    },
+    "alert_capture_s": {
+      "gui": [],
+      "firmware": []
+    },
+    "firmware_trace_sha256": "45d63acc51e46d0ba0c92ba3e671ca8f9d2302e68c0613f8d3e1e4aa8dcc48c0"
+  },
+  "empty_centered": {
+    "frames": 520,
+    "diff": {
+      "heart": 0,
+      "respiration": 0,
+      "presence": 334,
+      "fall": 0
+    },
+    "hr_rr_available": {
+      "gui": [
+        0,
+        0
+      ],
+      "firmware": [
+        0,
+        0
+      ]
+    },
+    "alert_capture_s": {
+      "gui": [],
+      "firmware": []
+    },
+    "firmware_trace_sha256": "f8ae5f78205b0b238471740c16a953585bd8b77f3f3062bbc3fcc84ca3be08a9"
+  },
+  "lying_forward": {
+    "frames": 1800,
+    "diff": {
+      "heart": 811,
+      "respiration": 951,
+      "presence": 1706,
+      "fall": 4
+    },
+    "hr_rr_available": {
+      "gui": [
+        811,
+        951
+      ],
+      "firmware": [
+        0,
+        0
+      ]
+    },
+    "alert_capture_s": {
+      "gui": [],
+      "firmware": [
+        47.369,
+        119.87,
+        143.874,
+        166.376
+      ]
+    },
+    "firmware_trace_sha256": "5dbd958da25fe709cb247a3ba4780f35a8522e62ff3a9a7110a40c9fa3c1b4c9"
+  },
+  "standing_left": {
+    "frames": 240,
+    "diff": {
+      "heart": 0,
+      "respiration": 0,
+      "presence": 170,
+      "fall": 0
+    },
+    "hr_rr_available": {
+      "gui": [
+        0,
+        0
+      ],
+      "firmware": [
+        0,
+        0
+      ]
+    },
+    "alert_capture_s": {
+      "gui": [],
+      "firmware": []
+    },
+    "firmware_trace_sha256": "300a01a5ba5cee3fdf3cbe013d105a29532652139f889e39ac8401050b5d8264"
+  }
+}

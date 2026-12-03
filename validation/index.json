@@ -1,0 +1,119 @@
+{
+  "nominal_hz": 10,
+  "reference": "Windows GUI v0.1.36",
+  "cases": [
+    {
+      "id": "empty_forward",
+      "label": "empty",
+      "site": "ceiling_forward",
+      "frames": 220,
+      "duration_s": 21.9,
+      "missing_frame_numbers": 0,
+      "first_capture_s": 2.33,
+      "last_capture_s": 24.231,
+      "gui_hr_frames": 0,
+      "gui_rr_frames": 0,
+      "gui_alert_capture_s": [],
+      "files": {
+        "background_initial/fall_background.json": "9f33ce9658e4ebdca4aa0c0546c06fa7531d7b0b13e742f66182a576732430fb",
+        "background_initial/occupancy_calibration.npz": "4e4127ff307140a3635eb3c7c22767fd92494c67d21e12a2a14dff293a293f24",
+        "background_initial/point_height_baseline.json": "ae7ff871e5d1ebb0950ea73c2ba3a6ebbeebe8dcd3921fffca2d167ff7f6a763",
+        "background_initial/reflection_background.npz": "e564d593a8ac5c127ce5d91a61dbcdb009e6e5c4f1c28ba009625d48d1ab5a45",
+        "metadata.json": "1e0872a367f3a055458dc11d5ddcd50df79937345c58bfdf4e17f0bc1f987448",
+        "reference.csv": "454c6d7a2286dd58eba8d60a5ac32e82ff05634def40c7eec0ad3607b948f748",
+        "uart.bin": "4a706b7975f0433618b2ae1995ac3de367e0589a35584ae0582f2ad3c1b1a8bd"
+      }
+    },
+    {
+      "id": "empty_centered",
+      "label": "empty",
+      "site": "ceiling_centered",
+      "frames": 520,
+      "duration_s": 51.902,
+      "missing_frame_numbers": 0,
+      "first_capture_s": 2.444,
+      "last_capture_s": 54.346,
+      "gui_hr_frames": 0,
+      "gui_rr_frames": 0,
+      "gui_alert_capture_s": [],
+      "files": {
+        "background_initial/fall_background.json": "c1f995799d31674aa2b8380d83970662d6de639ce60c7a7ff082c85737acbab8",
+        "background_initial/occupancy_calibration.npz": "6154d77458c1ac8bc74ff2669030a7601455f1d3e3419201a96800c51ca7b5c8",
+        "background_initial/point_height_baseline.json": "f551a25f82b590bd84efa76fe417377bc8db8b661cb4eb862a353467d8a14958",
+        "background_initial/reflection_background.npz": "cbb18203dc2512400051b295f9cde120e5af71755c07069b4d843148ca00a0dd",
+        "metadata.json": "ecf349f591353debea39f3a451a57288ac7150bc1cdd2500a8220762d76ac2e9",
+        "reference.csv": "eccf296b6e9260b8e377a80724ff638cc58479617351c1a82449312ebaf65334",
+        "uart.bin": "648d44eb049c0b78e4ea0280d11af86e20ab44db0635ba5598da43d7f4e2f603"
+      }
+    },
+    {
+      "id": "lying_forward",
+      "label": "continuously_lying_in_bed",
+      "site": "ceiling_forward",
+      "frames": 1800,
+      "duration_s": 179.91,
+      "missing_frame_numbers": 0,
+      "first_capture_s": 2.468,
+      "last_capture_s": 182.377,
+      "gui_hr_frames": 811,
+      "gui_rr_frames": 951,
+      "gui_alert_capture_s": [],
+      "files": {
+        "background_initial/fall_background.json": "9f33ce9658e4ebdca4aa0c0546c06fa7531d7b0b13e742f66182a576732430fb",
+        "background_initial/occupancy_calibration.npz": "4e4127ff307140a3635eb3c7c22767fd92494c67d21e12a2a14dff293a293f24",
+        "background_initial/point_height_baseline.json": "ae7ff871e5d1ebb0950ea73c2ba3a6ebbeebe8dcd3921fffca2d167ff7f6a763",
+        "background_initial/reflection_background.npz": "e564d593a8ac5c127ce5d91a61dbcdb009e6e5c4f1c28ba009625d48d1ab5a45",
+        "metadata.json": "1e0872a367f3a055458dc11d5ddcd50df79937345c58bfdf4e17f0bc1f987448",
+        "reference.csv": "bcb38df98ae670441cf9e584ed911cdfe8c9dc792b56ff7c2e01223c4b101ff8",
+        "uart.bin": "032b68853d0a3935d8507e0ac144c0d4023f503daa7e59263bc6645a7bc21613"
+      }
+    },
+    {
+      "id": "standing_left",
+      "label": "standing_beside_left_of_bed",
+      "site": "ceiling_centered",
+      "frames": 240,
+      "duration_s": 23.892,
+      "missing_frame_numbers": 0,
+      "first_capture_s": 2.587,
+      "last_capture_s": 26.479,
+      "gui_hr_frames": 0,
+      "gui_rr_frames": 0,
+      "gui_alert_capture_s": [],
+      "files": {
+        "background_initial/fall_background.json": "c1f995799d31674aa2b8380d83970662d6de639ce60c7a7ff082c85737acbab8",
+        "background_initial/occupancy_calibration.npz": "6154d77458c1ac8bc74ff2669030a7601455f1d3e3419201a96800c51ca7b5c8",
+        "background_initial/point_height_baseline.json": "f551a25f82b590bd84efa76fe417377bc8db8b661cb4eb862a353467d8a14958",
+        "background_initial/reflection_background.npz": "cbb18203dc2512400051b295f9cde120e5af71755c07069b4d843148ca00a0dd",
+        "metadata.json": "ecf349f591353debea39f3a451a57288ac7150bc1cdd2500a8220762d76ac2e9",
+        "reference.csv": "b4819eb1839aa60e286258566f140e4415cb2a52d84531a35f059316b9821e05",
+        "uart.bin": "58ea35ea609dee0aee142486ede727ffcce539106078d6c4fdc6eac16c22be7a"
+      }
+    },
+    {
+      "id": "fall_left_wall",
+      "label": "fall_on_left_floor",
+      "site": "wall_reference",
+      "frames": 300,
+      "duration_s": 29.9,
+      "missing_frame_numbers": 0,
+      "first_capture_s": 2.408,
+      "last_capture_s": 32.308,
+      "gui_hr_frames": 0,
+      "gui_rr_frames": 0,
+      "gui_alert_capture_s": [
+        14.309
+      ],
+      "files": {
+        "background_initial/fall_background.json": "1d0bbd52e950d74714fe612a494f198e0fe48c3534d21c627724bf7f36398c13",
+        "background_initial/occupancy_calibration.npz": "53b0c4ffff9f6845353d05851f70ac1814a45a6bd960152c51074b887ca6225e",
+        "background_initial/point_height_baseline.json": "88526716ba2097d9a9aa4bd6c73281ce53871b68171b7054d34e13c144e57aa9",
+        "background_initial/reflection_background.npz": "8a4a8f5e6a342dd7ec8616ab39f5b69ca362ce85817f8ccb822b486757651c6d",
+        "metadata.json": "e9f48d64b5486a7698fba025263ead6dac8df7fad594b62a0086c9eef0358b1e",
+        "reference.csv": "418135f2e93afda6ca8a81f608e8f2f1a93350331e61e9bcebe93c1e9c83c852",
+        "uart.bin": "0489342ccbd0b38996130cfc61fad2493ae80fde71beadb9a22e5cfd644c8d8c"
+      },
+      "reported_fall_onset_capture_s_approx": 5
+    }
+  ]
+}
