@@ -1,33 +1,27 @@
 #include "model.hpp"
+#include "beam_lags.hpp"
+#include <new>
 
 namespace hrs {
-double quantile(std::vector<double> v, double q) {
-    std::sort(v.begin(), v.end());
-    double at = (v.size() - 1) * q;
-    auto i = size_t(at);
-    return v[i] + (at - i) * (v[std::min(i + 1, v.size() - 1)] - v[i]);
-}
-
 Spatial::Spatial(const Profile &profile)
-    : p(profile), power(p.baseline.size()), excess(power.size()), neighbors(p.raised.size()) {
-    for (size_t i = 0; i < p.raised.size(); ++i)
-        for (size_t j = 0; j < p.raised.size(); ++j) {
-            double d = 0;
-            for (int k = 0; k < 3; ++k) {
-                double dx = p.raised_xyz[i][k] - p.raised_xyz[j][k];
-                d += dx * dx;
-            }
-            if (d <= .25 * .25)
-                neighbors[i].push_back(j);
-        }
-}
+    : p(profile), raised(
+#ifdef HRS_HIL
+            // Replay can alternate two ceiling sites without reallocating an
+            // initialized Processor or fragmenting the USB driver's heap.
+            new(std::nothrow) RaisedScratch[Profile::ceiling_raised_limit]{}
+#else
+            p.raised.size ? new(std::nothrow) RaisedScratch[p.raised.size]{} : nullptr
+#endif
+            ) {}
 
 void Spatial::classify(const IQ &iq) {
     for (int b = 0; b < bins; ++b)
         for (int c = 0; c < antennas; ++c) {
-            auto z = iq[(b + first_bin) * antennas + c].value();
-            sums[b * antennas + c] += z;
-            energy[b] += std::norm(z);
+            auto z = iq[(b + first_bin) * antennas + c];
+            auto &sum = sums[b * antennas + c];
+            sum[0] += z.re;
+            sum[1] += z.im;
+            energy[b] += double(int64_t(z.re)*z.re + int64_t(z.im)*z.im);
         }
     if (++occ_count != 20)
         return;
@@ -35,8 +29,10 @@ void Spatial::classify(const IQ &iq) {
         double maxpow = 0, maxmotion = -INFINITY, prevpow = 0, prevmotion = 0;
         for (int b = 0; b < bins; ++b) {
             double centered = energy[b];
-            for (int c = 0; c < antennas; ++c)
-                centered -= std::norm(sums[b * antennas + c]) / 20;
+            for (int c = 0; c < antennas; ++c) {
+                const auto &z = sums[b * antennas + c];
+                centered -= double(int64_t(z[0])*z[0] + int64_t(z[1])*z[1]) / 20;
+            }
             double db = 10 * std::log10(1 + energy[b] / 240);
             double md = 10 * std::log10(1 + std::max(0., centered) / 240);
             motion[b] = md - p.motion_max[b];
@@ -53,10 +49,11 @@ void Spatial::classify(const IQ &iq) {
         int vote = maxpow >= p.power_present
                        ? 1
                        : (maxpow <= p.power_empty && maxmotion <= p.motion_empty ? 0 : -1);
-        votes.push_back(vote);
-        if (votes.size() > 3)
-            votes.pop_front();
-        raw = votes.size() == 3 && votes[0] == votes[1] && votes[1] == vote ? vote : -1;
+        votes[0] = votes[1];
+        votes[1] = votes[2];
+        votes[2] = int8_t(vote);
+        vote_count = std::min(3u, vote_count+1);
+        raw = vote_count == 3 && votes[0] == votes[1] && votes[1] == vote ? vote : -1;
         have_motion = true;
     }
     occ_count = 0;
@@ -65,105 +62,156 @@ void Spatial::classify(const IQ &iq) {
 }
 
 void Spatial::accumulate_map(const IQ &iq) {
-    if (!beam_count)
-        std::fill(power.begin(), power.end(), 0);
-    for (int b = 0; b < bins; ++b) {
-        std::array<Beam, antennas> z;
-        for (int c = 0; c < antennas; ++c)
-            z[c] = Beam(iq[(b + first_bin) * antennas + c].value());
-        for (int d = 0; d < p.directions; ++d) {
-            Beam v{};
-            for (int c = 0; c < antennas; ++c)
-                v += z[c] * p.steering[d * antennas + c];
-            float amplitude = std::abs(v);
-            power[b * p.directions + d] += amplitude * amplitude;
-        }
-    }
-    if (++beam_count != 5)
+    if (!p.ready) {
         return;
+    }
+    constexpr int dir = Profile::directions;
+    if (beam_count < 4) {
+        std::copy_n(iq.begin() + first_bin * antennas, bins * antennas,
+                    beam_history[beam_count++].begin());
+        return;
+    }
     beam_count = 0;
     has_map = true;
-    for (size_t i = 0; i < power.size(); ++i) {
-        power[i] /= 5;
-        excess[i] = power[i] - 4 * std::max(p.baseline[i], p.baseline_median);
+    unsigned floor = 0, raised_end = 0;
+    std::array<unsigned, bins> active;
+    unsigned active_count = 0;
+    for (unsigned b = 0; b < bins; ++b) {
+        auto &cov = covariance[b];
+        const unsigned end = (b+1)*dir;
+        cov.floor_at = floor;
+        cov.raised_at = raised_end;
+        while (floor < p.floor.size && p.floor[floor] < end) ++floor;
+        while (raised_end < p.raised.size && p.raised[raised_end] < end) ++raised_end;
+        cov.floor_end = floor;
+        cov.raised_end = raised_end;
+        cov.full = cov.raised_at != cov.raised_end;
+        if (cov.floor_at == cov.floor_end && !cov.full)
+            continue;
+        active[active_count++] = b;
+        cov.corr.fill(0);
+        cov.floor_sum = 0;
+        cov.peak = cov.dc = 0;
+        for (int f = 0; f < 5; ++f) {
+            Beam z[antennas];
+            for (int c = 0; c < antennas; ++c) {
+                auto x = f == 4 ? iq[(b+first_bin)*antennas+c] : beam_history[f][b*antennas+c];
+                z[c] = {float(x.re), float(x.im)};
+                cov.dc += std::norm(z[c]);
+            }
+            for (auto pair : beam_pairs) {
+                auto x = z[pair.a], y = z[pair.b];
+                cov.corr[2*pair.lag] += x.real()*y.real() + x.imag()*y.imag();
+                cov.corr[2*pair.lag+1] += pair.sign*(x.imag()*y.real() - x.real()*y.imag());
+            }
+        }
+        cov.dc *= 1.f/(5*antennas*antennas);
     }
-    for (int b = 0; b < bins; ++b) {
-        auto begin = excess.begin() + b * p.directions;
-        float gate = std::max(1.f, .25f * *std::max_element(begin, begin + p.directions));
-        for (auto it = begin; it != begin + p.directions; ++it)
-            if (*it <= gate)
-                *it = 0;
+    for (int d = 0; d < dir; ++d) {
+        // Reuse one flash-cache line group for all distance rows. A
+        // range-major walk repeatedly loaded the 80 KiB kernel on ESP32.
+        std::array<float, 40> weights;
+        std::memcpy(weights.data(), beam_weights[d], sizeof(weights));
+        for (unsigned i = 0; i < active_count; ++i) {
+            const unsigned b = active[i], cell = b*dir+d;
+            auto &cov = covariance[b];
+            bool floor_cell = cov.floor_at < cov.floor_end && p.floor[cov.floor_at] == cell;
+            if (!cov.full && !floor_cell)
+                continue;
+            float v0 = cov.dc, v1 = 0, v2 = 0, v3 = 0;
+            for (unsigned j = 0; j < cov.corr.size(); j += 4) {
+                v0 += cov.corr[j]*weights[j];
+                v1 += cov.corr[j+1]*weights[j+1];
+                v2 += cov.corr[j+2]*weights[j+2];
+                v3 += cov.corr[j+3]*weights[j+3];
+            }
+            const float raw_power = std::max(0.f, (v0+v1)+(v2+v3));
+            if (floor_cell) {
+                cov.floor_sum += raw_power;
+                ++cov.floor_at;
+            }
+            if (cov.full) {
+                const float delta = raw_power-4*std::max(p.baseline[cell], p.baseline_median);
+                cov.peak = std::max(cov.peak, delta);
+                if (cov.raised_at < cov.raised_end && p.raised[cov.raised_at] == cell) {
+                    auto &point = raised[cov.raised_at++];
+                    point.power = raw_power;
+                    point.excess = delta;
+                }
+            }
+        }
     }
     floor_power = 0;
-    for (auto i : p.floor)
-        floor_power += power[i];
+    for (unsigned i = 0; i < active_count; ++i)
+        floor_power += covariance[active[i]].floor_sum;
+    for (unsigned i = 0; i < p.raised.size; ++i)
+        if (raised[i].excess <= std::max(1.f, .25f*covariance[p.raised[i]/dir].peak))
+            raised[i].excess = 0;
 }
 
 bool Spatial::bed_motion() const {
     if (!have_motion)
         return false;
-    for (auto i : p.raised)
-        if (motion[i / p.directions] >= 6)
+    for (size_t i = 0; i < p.raised.size; ++i)
+        if (motion[p.raised[i] / Profile::directions] >= 6)
             return true;
     return false;
 }
-
 bool Spatial::compute_local(uint32_t frame) {
     if (frame - local_frame != 5)
-        support.clear();
+        support_count = 0;
     local_frame = frame;
     float peak = 0;
-    for (auto i : p.raised)
-        peak = std::max(peak, excess[i]);
-    std::vector<uint8_t> valid(p.raised.size()), near(valid.size());
-    for (size_t i = 0; i < valid.size(); ++i) {
+    for (size_t i = 0; i < p.raised.size; ++i)
+        peak = std::max(peak, raised[i].excess);
+    for (size_t i = 0; i < p.raised.size; ++i) {
         auto cell = p.raised[i];
-        float w = excess[cell];
-        if (w <= 0 || w < .15 * peak || motion[cell / p.directions] < 12)
+        float w = raised[i].excess;
+        raised[i].valid = 0;
+        if (w <= 0 || w < .15 * peak || motion[cell / Profile::directions] < 12)
             continue;
         int count = 0;
         double measured = 0, empty = 0;
-        for (int j : neighbors[i]) {
-            auto ix = p.raised[j];
-            count += excess[ix] > 0 && excess[ix] >= .35 * w;
-            measured += power[ix];
-            empty += p.baseline[ix];
+        for (size_t off = p.offsets[i]; off < p.offsets[i+1]; ++off) {
+            auto j = p.neighbors[off];
+            count += raised[j].excess > 0 && raised[j].excess >= .35 * w;
+            measured += raised[j].power;
+            empty += p.baseline[p.raised[j]];
         }
-        valid[i] = count >= 4 && (1 + measured >= 4 * (1 + empty));
+        raised[i].valid = count >= 4 && (1 + measured >= 4 * (1 + empty));
     }
     bool found = false;
-    for (size_t i = 0; i < valid.size(); ++i) {
-        if (valid[i] && support.size() == 2 && support[0][i] && support[1][i])
+    for (size_t i = 0; i < p.raised.size; ++i) {
+        if (raised[i].valid && support_count == 2 && raised[i].support[0] && raised[i].support[1])
             found = true;
-        for (auto j : neighbors[i])
-            if (valid[j]) {
-                near[i] = 1;
+        auto &near = raised[i].support[support_slot];
+        near = 0;
+        for (size_t off = p.offsets[i]; off < p.offsets[i+1]; ++off)
+            if (raised[p.neighbors[off]].valid) {
+                near = 1;
                 break;
             }
     }
-    if (support.size() == 2)
-        support.pop_front();
-    support.push_back(std::move(near));
+    support_slot ^= 1;
+    support_count = std::min(2u, support_count + 1);
     return found;
 }
 
 // Only the existence and anchor location of the echo enter the four output fields.
 bool Spatial::select_echo(uint32_t frame, bool strong) {
-    if (p.raised.empty())
+    if (!p.raised.size)
         return false;
-    auto weight = [&](int i) { return excess[p.raised[i]]; };
     auto cluster = [&](int i) {
         int count = 0;
-        for (int j : neighbors[i])
-            if (weight(j) >= .35 * weight(i))
+        for (size_t off = p.offsets[i]; off < p.offsets[i+1]; ++off)
+            if (raised[p.neighbors[off]].excess >= .35 * raised[i].excess)
                 ++count;
         return count >= 8;
     };
     int peak = 0;
-    for (size_t i = 1; i < p.raised.size(); ++i)
-        if (weight(i) > weight(peak))
-            peak = i;
-    if (weight(peak) <= 0)
+    for (size_t i = 1; i < p.raised.size; ++i)
+        if (raised[i].excess > raised[peak].excess) peak = int(i);
+    if (raised[peak].excess <= 0)
         return false;
     if (cluster(peak)) {
         anchor = peak;
@@ -173,39 +221,54 @@ bool Spatial::select_echo(uint32_t frame, bool strong) {
     }
     if (anchor < 0 || frame - anchor_frame > 30 || !(strong || strong_anchor))
         return false;
-    auto candidates = neighbors[anchor];
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [&](int a, int b) { return weight(a) > weight(b); });
-    for (auto i : candidates) {
-        if (weight(i) < .5 * weight(peak))
-            break;
-        if (!cluster(i))
+    int best = -1;
+    double best_ratio = 0;
+    // Neighbors are sorted by cell index. Select the same first passing cell
+    // as the stable weight sort, without a per-frame heap allocation.
+    for (size_t off = p.offsets[anchor]; off < p.offsets[anchor+1]; ++off) {
+        auto i = p.neighbors[off];
+        if (raised[i].excess < .5 * raised[peak].excess || (best >= 0 && raised[i].excess <= raised[best].excess) || !cluster(i))
             continue;
         double measured = 1, empty = 1;
-        for (int j : neighbors[i]) {
-            measured += power[p.raised[j]];
-            empty += p.baseline[p.raised[j]];
+        for (size_t j = p.offsets[i]; j < p.offsets[i+1]; ++j) {
+            auto ix = p.neighbors[j];
+            measured += raised[ix].power;
+            empty += p.baseline[p.raised[ix]];
         }
-        if (measured < 4 * empty)
-            continue;
-        if (occupied && strong && weight(i) >= .8 * weight(peak) && measured >= 10 * empty) {
-            anchor = i;
-            anchor_frame = frame;
-            strong_anchor = true;
+        if (measured >= 4 * empty) {
+            best = i;
+            best_ratio = measured / empty;
         }
-        return true;
     }
-    return false;
+    if (best < 0)
+        return false;
+    if (occupied && strong && raised[best].excess >= .8 * raised[peak].excess && best_ratio >= 10) {
+        anchor = best;
+        anchor_frame = frame;
+        strong_anchor = true;
+    }
+    return true;
 }
 
-bool Spatial::standing(const std::vector<Point> &points) const {
+bool Spatial::standing(const uint8_t *points, size_t count) const {
     if (!p.ceiling || !have_motion)
         return false;
-    for (const auto &q : points) {
+    for (size_t i = 0; i < count; ++i) {
+        Point q;
+        std::memcpy(q.data(), points + i * sizeof(q), sizeof(q));
+        double dist = std::sqrt(double(q[0]) * q[0] + double(q[1]) * q[1] + double(q[2]) * q[2]);
+        if (dist > 3.5)
+            continue;
         MaskKey key;
         for (int k = 0; k < 3; ++k)
             key[k] = int(std::floor(q[k] / .2f));
-        if (p.masked.count(key))
+        bool masked = false;
+        for (size_t j = 0; j < p.masked.size; ++j)
+            if (p.masked[j] == key) {
+                masked = true;
+                break;
+            }
+        if (masked)
             continue;
         Vec3 room = p.origin;
         for (int i = 0; i < 3; ++i)
@@ -215,9 +278,6 @@ bool Spatial::standing(const std::vector<Point> &points) const {
         if (room[0] < a[0] - a[4] || room[0] > a[1] + a[4] || room[1] < a[2] || room[1] > a[3] ||
             room[2] < 1 || room[2] > 2)
             continue;
-        double dist = std::sqrt(double(q[0]) * q[0] + double(q[1]) * q[1] + double(q[2]) * q[2]);
-        if (dist > 3.5)
-            continue;
         int bin = int(std::nearbyint(dist / range_step));
         for (int b = 0; b < bins; ++b)
             if (std::abs(b + first_bin - bin) <= 1 && motion[b] >= 6)
@@ -226,13 +286,19 @@ bool Spatial::standing(const std::vector<Point> &points) const {
     return false;
 }
 
-SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const std::vector<Point> &points) {
+void Spatial::break_stream() {
+    step(last + 1, nullptr, nullptr, 0);
+    have_frame = false;
+    hrs_power_reset(&alarm);
+}
+
+SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points, size_t count) {
     bool gap = !iq || (have_frame && frame - last != 1);
     if (gap) {
         occ_count = beam_count = 0;
         sums.fill({});
         energy.fill(0);
-        votes.clear();
+        vote_count = 0;
         raw = -1;
         have_motion = has_map = false;
         margin = 0;
@@ -245,14 +311,14 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const std::vector<Poin
         accumulate_map(*iq);
     }
     bool updated = iq && !beam_count;
-    bool enabled = available && raw != 0 && has_map && !p.bed.empty() && (!p.ceiling || bed_motion());
+    bool enabled = available && raw != 0 && has_map && p.raised.size != 0 && (!p.ceiling || bed_motion());
     if (!enabled || raw != 1) {
         anchor = -1;
         strong_anchor = false;
     }
     if (p.ceiling) {
         if (!enabled || !(raw == 1 || occupied || margin >= 0)) {
-            support.clear();
+            support_count = 0;
             local_echo = false;
         } else if (updated)
             local_echo = compute_local(frame);
@@ -290,8 +356,8 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const std::vector<Poin
         }
     }
     HrsPowerEvent e{};
-    double db = updated && !p.floor.empty() ? 10 * std::log10(1 + floor_power) : NAN;
-    r.fall = hrs_power_update(&alarm, frame, db, r.presence == 0 && !standing(points), 0, &e);
+    double db = updated && p.floor.size != 0 ? 10 * std::log10(1 + floor_power) : NAN;
+    r.fall = hrs_power_update(&alarm, frame, db, r.presence == 0 && !standing(points, count), 0, &e);
     return r;
 }
 } // namespace hrs

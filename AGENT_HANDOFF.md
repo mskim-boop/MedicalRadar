@@ -1,56 +1,69 @@
-# MedicalRadar 에이전트 인수인계
+# MedicalRadar COM3 handoff
 
-2026-12-03 · `gui-parity-cpp-1` · 기준 GUI Windows 병상 모니터 v0.1.36
+2026-12-04 · **medicalradar-com3-refactor-3**
 
-**다음 에이전트는 [processor.hpp](firmware/gui_parity/processor.hpp)의 `hrs::Processor::process_packet`에서 시작한다.** 이 C++ 코드가 원본 TI UART 패킷과 설치 당시 빈방 기준을 받아 심박·호흡의 1분 평균, 침대 재실, 낙상 의심을 프레임마다 계산한다. PC 재생에서 GUI와 네 값이 같은 프레임에 나왔다. 이번 인수 범위에는 소스, Windows 실행본, ESP32 Xtensa용 정적 라이브러리가 있다.
+Start with `Processor::decode_spatial` and `Processor::measure_vitals` in [processor.cpp](firmware/gui_parity/processor.cpp) and the [COM3 UART and workers](firmware/src/main.cpp). The foreground emits presence/fall (BP2) immediately and passes compact frame tickets to the ordered vitals worker. Its helper handles independent spectral candidates only. Delayed rates (BV2) keep the original frame ID. The [change report](reports/CHG-0003.md) and [progress log](reports/CHG-0003-progress.md) contain the wire format, timing and memory evidence.
 
-## 즉시 재현
+## Offline reproduction
 
-프로젝트 루트에서 실행한다. 수집 중인 장치와 COM 포트를 열 필요가 없다.
+Run from the repository root. These commands do not use a serial port.
 
 ```powershell
-Set-Location 'C:\Users\JCOMS_Lab2\orca\projects\MedicalRadar'
-python -B validation/gui_parity.py verify
+python -m platformio run --project-dir firmware
+python -B validation/verify.py --require-gui-match
+python -B validation/verify.py --samples-only
+python -B validation/verify_gui.py
+python -B validation/verify_wire_guards.py
+python -B validation/verify_server_compat.py
 python -B validation/verify_gui_parity_gaps.py
 ```
 
-첫 명령은 C++를 빌드하고 실측 5건의 저장 기준값과 모든 프레임을 비교한다. 정상 종료는 0이며 네 항목의 `differences`는 각각 0이다. 두 번째 명령은 같은 실측 신호에서 짧은 누락과 긴 단절, 32비트 프레임 번호 순환이 있을 때에도 GUI와 같은 시점에 값을 유지하거나 비우는지 검증한다. Python 의존성은 `validation/requirements-gui.txt`다. Windows 검증 환경은 Python 3.14, GNU g++ 13이다.
+Strict replay is zero mismatches in all four fields on all 2,780 ceiling frames. `python -B validation/gui_parity.py verify` additionally checks the unrounded rates and the wall sample. The historic preview baseline should be reproduced from `fw/medicalradar-com3-preview-1`, not this worktree.
 
-한 기록의 결과만 출력하는 방법은 아래와 같다. 정답 CSV가 없는 새 기록도 `metadata.json`, `background_initial/`, `uart.bin`이 있으면 처리한다. 네 출력에 프레임 번호를 붙인 CSV가 표준 출력에 나온다. 빈 생체값은 공란, 재실은 `present/empty/unknown`, 낙상은 해당 프레임에서 0 또는 1이다.
+## Site provisioning and hardware checks
+
+Set `$record` to the directory of a completed GUI empty-room recording for the site. Install the dependencies with `python -m pip install -r server/requirements.txt -r validation/requirements-gui.txt`. The first command below only builds the local profile and prints the esptool command. Close other programs using COM3 before the actual profile write or monitor.
 
 ```powershell
-python -B validation/gui_parity.py --exe releases/gui-parity-cpp-1/hrs-gui-parity.exe run validation/samples/lying_forward
+python -B server/provision_profile.py --port COM3 --dry-run "$record" "build/site-calibration.hrp2"
+python -B server/provision_profile.py --port COM3 "$record" "build/site-calibration.hrp2"
+python -B server/server_empty_monitor.py --port COM3
+# Alternatively, run the dashboard instead of the monitor above.
+python -B server/dashboard.py --port COM3
 ```
 
-별도 Windows GUI 원본 기록을 검증할 때에는 `python -B validation/gui_parity.py verify-record <기록폴더>`를 사용한다. `frame_times.csv`의 실제 프레임과 시간을 이용해 고정한 GUI 코드를 독립적으로 실행하고 C++ 출력과 비교한다. 새 Orca 워크트리에서는 `$env:MEDICALRADAR_SAMPLES = 'C:\Users\JCOMS_Lab2\orca\projects\MedicalRadar\validation\samples'`로 로컬 실측 폴더를 공유할 수 있다.
+The helper derives the address and size from the COM3 partition CSV, currently `0x3d0000` and 192 KiB. It writes only this profile slot, separate from the firmware image, and can reuse a dry-run file if its contents are identical.
 
-## 무엇이 같았는가
+The monitor queries `C:profileStatus` and exits unless HRS_GUI2 is `READY`. Stdout keeps one JSONL row per frame. The original fields remain and the v2 monitor adds latency, queue depth and result availability. The dashboard receives the raw BP2 scene separately, so it updates before BV2. Firmware notes and warnings about lost or missing records go to stderr. Type `status` to query again. The old `empty` command only explains offline provisioning and sends nothing to the device.
 
-비교 기준은 네 항목의 **프레임 번호, 공란 여부, 재실 상태, 낙상 이벤트, 반올림 전의 심박·호흡 평균값**이다. 샘플의 출력 CSV는 검증기만 읽는다. C++ 실행본의 입력은 미리 준비한 설치 프로필 한 개와 `uart.bin` 두 파일이다. 설치 프로필 생성은 기록의 빈방 기준과 센서의 기하·채널 설정만 사용한다.
+During an authorized board test, check boot, profile `READY`, sustained 10 Hz, peak latency, minimum heap, stack high-water and real ceiling-fall sensitivity. `C:profileStatus` exposes `dram_min`, `largest`, `stack_free`, `max_us`, `history_peak`, `history_overrun`, `overflow` and `bt_release`. Do not infer hardware or clinical validation from sample parity.
 
-| 검증 구간 | 프레임 수 | GUI와 C++ 결과 |
-|---|---:|---|
-| 빈 침대 2건, 연속 재실, 침대 왼쪽 기립, 왼쪽 바닥 낙상 | 3,080 | 네 항목 모두 불일치 0 |
-| 위 샘플을 만들 때 사용하지 않은 원본 기록 6건 | 17,548 | 네 항목 모두 불일치 0 |
-| 13:49:37 연속 재실 원본 전체 | 3,705 | 심박 2,196, 호흡 2,716프레임 출력. 경보 0. 첫 1,800프레임은 위 샘플에 포함 |
-| 누락·순환 회귀 시험 | 1,785 | 네 항목 모두 불일치 0. 측정이 사라진 시점도 일치 |
+[Final location and image](FINAL.md) · [Image checksum](releases/medicalradar-com3-refactor-3/SHA256SUMS)
 
-누운 샘플에서 첫 재실은 수집 경과 13.365초, 첫 호흡은 73.372초, 첫 심박은 79.367초다. 벽 설치 왼쪽 바닥 낙상 경보는 14.309초다. 현장 낙상 민감도를 확인하려면 천장 설치에서 실제 낙상이라고 표시한 독립 기록이 추가로 필요하다. 각 원본 기록의 시각과 결과는 [CHG-0002](reports/CHG-0002.md)에 있다.
+## COM3 HIL and app-only writes
 
-## 소스와 장치 이식
+**Always use `--no-stub` on this CH9102 adapter.** The upload stub can hang and require replugging. Enforce a hard subprocess timeout and stop on a timeout. Do not write the bootloader, partition table or NVS.
 
-| 파일 | 담당 처리 |
-|---|---|
-| [processor.cpp](firmware/gui_parity/processor.cpp) | 한 패킷에서 12가상채널 I/Q와 점군을 읽어 재실·낙상·생체 계산을 순서대로 실행 |
-| [spatial.cpp](firmware/gui_parity/spatial.cpp) | 20프레임 I/Q 변동과 5프레임 빔 파워, 침대 높이 후보의 지속·재획득, 3초 재실, 기립 시 낙상 억제 |
-| [empty_power_fall.c](firmware/src/empty_power_fall.c) | 공실일 때 원본 바닥 반사파워 변화를 5초간 대조하고 경보 프레임 계산 |
-| [vitals.cpp](firmware/gui_parity/vitals.cpp) | 재실 중 400프레임 위상 이력, 채널 선정, 짧은 공백 보간, 유효 후보 추적, 60초 이동평균과 미출력 처리 |
-| [spectrum.cpp](firmware/gui_parity/spectrum.cpp) | 대역 필터, VMD 호흡 후보, 호흡 고조파를 제외한 심박 스펙트럼 후보 |
-| [gui_parity.py](validation/gui_parity.py) | 프로필 변환, PC·Xtensa 컴파일, 저장 기록 대조 |
-| [replay.cpp](firmware/gui_parity/replay.cpp) | PC에서 정적 프로필과 UART 파일을 읽는 명령행 진입점 |
+```powershell
+function Write-Com3App($image) {
+    python -c "import subprocess,sys; subprocess.run([sys.executable,'-m','esptool','--chip','esp32','--port','COM3','--no-stub','write-flash','0x10000',sys.argv[1]],timeout=135,check=True)" $image
+    if ($LASTEXITCODE -ne 0) { throw 'COM3 app write stopped. Do not retry a timeout.' }
+}
 
-`python -B validation/gui_parity.py build-esp-library`는 동일 계산 소스를 Xtensa용으로 컴파일한다. 산출물은 `libhrs-gui-parity-esp32.a`다. 현재 구현은 재실 시 원본 이력만 `33 × 12 × 400 × 4 = 633,600 B`를 요구하고 여기에 빔 파워 배열, VMD·FFT 작업 공간이 추가된다. COM3의 빌드 기준 데이터 RAM은 327,680 B다. **이 버전의 검증 범위는 PC에서의 출력 동등성과 Xtensa 컴파일까지다. COM3 단독 실행과 플래시는 보류 상태다.**
+python -B validation/verify_hil.py --prepare
+python -m platformio run --project-dir firmware -e hrs_com3_hil
+Write-Com3App 'firmware/.pio/build/hrs_com3_hil/firmware.bin'
+New-Item -ItemType Directory -Force build | Out-Null
+python -B validation/verify_hil.py --port COM3 --paced --report build/hil-v3d.json --timings build/hil-v3d-times.json
+python -B validation/verify_hil.py --port COM3 --paced --case lying_forward --repeat 5 --report build/hil-v3-stress.json --timings build/hil-v3-stress-times.json
 
-다음 리팩토링은 `gui_parity` 코드의 저장 구조를 바꿀 때마다 동일성 검사를 반복한다. 12채널 경로 선택, 짧은 누락에서의 분수 I/Q 보간, 낙상 프레임, 출력 공란까지 보존한다. 장치에서 쓸 빈방 학습·NVS 입력은 현재 `Profile`이 받는 기준과 값이 일치해야 한다. 이후 보드에 링크할 때에는 실제 최대 힙, 스택, 프레임 처리시간과 10 Hz 연속 수신을 측정한다. 사용자가 지정한 대상은 COM3 한 대다.
+# Run separately after reviewing HIL, to leave the device in normal radar mode.
+Write-Com3App 'releases/medicalradar-com3-refactor-3/firmware.bin'
+python -B server/server_empty_monitor.py --port COM3
+```
 
-이전 4채널 시험 후보는 태그 `fw/medicalradar-com3-preview-1`과 `firmware/src/server_empty.h`에 보존했다. 해당 후보의 불일치 수치는 [이전 검증 보고서](reports/CHG-0001.md)에 있다.
+The centered HRP2 already in the data slot is used for centered cases. Do not rewrite it if the format and site have not changed. Forward cases use a separate calibration embedded only in the HIL image. UART capture acknowledgments validate the input CRC before queuing and do not wait for vital results. Board scene, DSP and vital publication latency are reported separately. The scene limit is 80 ms and the HIL vital benchmark ceiling defaults to 1,000 ms. In normal mode `profileStatus` also reports `front_us`, `queue_depth`, `queue_peak`, `queue_capacity`, `queue_drop`, `worker_stack`, `helper_stack` and `gaps`. A live occupied or fall test remains separate from replay.
+
+Both board HIL commands above exited 0. The full comparable suite has 2,780 matching frames. The same-boot stress has 9,000 matching frames, no gaps/drops/overruns and a 10/20 queue high-water. Worst stress publication times were 34.940 ms for scene and 959.675 ms for vitals. The 80 ms goal is met for scene, not for vitals. Details and stage measurements are in [CHG-0003](reports/CHG-0003.md).
+
+COM3 is already flashed with the normal v3 app and the centered HRP2 is unchanged. The physical radar streamed 610 joined frames without gaps over 61.026 s and the verification process closed COM3. Run `python -B server/dashboard.py --port COM3` for the planned occupied test. Do not open the JSONL monitor and dashboard concurrently on the same port.

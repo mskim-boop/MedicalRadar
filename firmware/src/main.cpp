@@ -1,442 +1,739 @@
 #include <Arduino.h>
-#include "driver/uart.h"
-#include "patient_core.h"
+#include <driver/uart.h>
+#include <esp_heap_caps.h>
+#include <esp_bt.h>
+#include <esp_partition.h>
+#include <freertos/semphr.h>
+#include <memory>
+#include <new>
+#include "../gui_parity/processor.hpp"
+#include "../gui_parity/hil_trace.hpp"
 #include "sensor_profile.h"
-#ifdef HRS_REPLAY_ONLY
-#include "replay_bed_support.h"
+
+#ifdef HRS_HIL
+namespace hrs { HilTrace hil_trace{}; }
+extern "C" const uint8_t hil_forward_start[], hil_forward_end[];
 #endif
-#ifdef HRS_HYBRID
-#include "hybrid_storage.h"
-static HybridStorage installation;
-#elif defined(HRS_SERVER_EMPTY)
-#include "server_empty.h"
-static ServerEmpty bedFall;
-#else
-#include "bed_fall_storage.h"
-static BedFallStorage bedFall;
+
+size_t getArduinoLoopTaskStackSize() { return 10240; }
+
+namespace {
+using namespace hrs;
+constexpr uart_port_t cliPort = UART_NUM_1, dataPort = UART_NUM_2;
+constexpr uint8_t magic[8] = {2, 1, 4, 3, 6, 5, 8, 7};
+// Classic ESP32 IRAM data must use aligned, volatile 32-bit accesses.
+IRAM_ATTR static volatile uint32_t historyIram[HistoryStorage::iram_words]{};
+static uint32_t historyDram[HistoryStorage::dram_words]{};
+HistoryStorage history{historyIram, historyDram};
+std::unique_ptr<HistoryStorage::Block[]> banks[HistoryStorage::banks];
+SpectrumFft sharedFft;
+SpectrumWorkspace workspace(sharedFft);
+StaticSemaphore_t fftMutexControl;
+SemaphoreHandle_t fftMutex = nullptr;
+static uint8_t pending[Processor::max_packet];
+static char command[128], cliReply[384];
+size_t pendingSize = 0, commandSize = 0, cliReplySize = 0;
+uint32_t seq = 0, badFrames = 0, frames = 0, overflows = 0, worstUs = 0;
+uint32_t frameGaps = 0, lastRadarFrame = 0;
+uint32_t worstFrontUs = 0, queueDrops = 0, queuePeak = 0, queued = 0;
+uint32_t workerStack = 0, helperStack = 0, historyOverruns = 0, historyPeak = 0, streamEpoch = 1;
+bool resetWorkerMetrics = false, pipelineReady = false;
+uint32_t boot = 0, sentAt = 0;
+int configIndex = 0;
+bool waiting = false, running = false, uartReady = false;
+bool haveRadarFrame = false;
+int dataRxCapacity = 8192;
+esp_err_t btRelease = ESP_FAIL;
+QueueHandle_t cliEvents, dataEvents;
+Profile profile;
+std::unique_ptr<Processor> monitor;
+spi_flash_mmap_handle_t profileMapping;
+const char *profileState = "NEEDS_PROFILE";
+unsigned resourceStage = 0, resourceFree = 0, resourceLargest = 0;
+#ifdef HRS_HIL
+const uint8_t *centeredBase = nullptr;
+size_t centeredSize = 0, hilExpected = 0;
+bool hilActive = false, hilHaveFrame = false;
+uint32_t hilLast = 0, hilGaps = 0, hilBegin = 0, hilStreamRemaining = 0, hilSegment = 0;
+size_t hilRxCapacity = 8192;
+uint32_t hilExpectedCrc = 0;
+uint8_t hilHeader[8];
+size_t hilHeaderSize = 0;
 #endif
-static QueueHandle_t q1,q2;
-static uint32_t bridgeSeq=0,frameCount=0,badFrames=0,overflows=0;
-static bool productMode=true,maintenance=false,hostOwned=false,autoWaiting=false,measuring=false;
-static char commandLine[256],automaticReply[1024];static size_t commandLength=0,replyLength=0;
-static uint8_t pending[24576];static size_t pendingLength=0;
-/* Raw frames use a bounded queue and spare TX capacity only. Measurements keep
- * priority; saturation drops complete raw frames and is reported explicitly. */
-static uint8_t *rawFrames[2]={nullptr,nullptr};static uint32_t rawLengths[2],rawIds[2],rawCrcs[2];
-static size_t rawCapacity[2]={};
-static unsigned rawHead=0,rawCount=0,rawOffset=0;static bool rawEnabled=false;
-#ifdef HRS_HYBRID
-static bool rawForInstallation=false;
-#ifdef HRS_REPLAY_ONLY
-static bool replayRoute=false;
+
+// Compact 20-frame ring. Hardware UART is drained on the Arduino core even
+// while the 2-second spectral evaluation owns the other core. Slot indexes
+// have one owner at a time, passed by FreeRTOS queues.
+struct DspSlot {
+    VitalInput input;
+    Measurement measurement;
+    uint32_t accepted, front, work, epoch, stack, helper_stack, peak, overruns;
+    bool clear_metrics;
+#ifdef HRS_HIL
+    HilTrace stage;
+    uint32_t payload_crc;
 #endif
-#endif
-static uint32_t rawSent=0,rawDropped=0;
-#ifdef HRS_HYBRID
-static SemaphoreHandle_t rawMutex,txMutex;
-struct MutexGuard {
- SemaphoreHandle_t handle;
- explicit MutexGuard(SemaphoreHandle_t h):handle(h){xSemaphoreTake(handle,portMAX_DELAY);}
- ~MutexGuard(){xSemaphoreGive(handle);}
 };
-#define RAW_LOCK MutexGuard rawGuard(rawMutex)
+constexpr unsigned slotCount = 20;
+DspSlot dspSlots[slotCount];
+QueueHandle_t freeSlots, workSlots, doneSlots;
+StaticQueue_t queueControls[3];
+uint8_t queueBytes[3][slotCount];
+StaticTask_t workerControl;
+StackType_t workerWords[11264/sizeof(StackType_t)];
+DspSlot &getSlot(unsigned i) { return dspSlots[i]; }
+
+// A preemptible spectral helper runs on the input core. UART and spatial
+// processing have higher priority. Only independent candidates are sent here.
+class RadarSpectrumAssistant final : public SpectrumAssistant {
+    std::unique_ptr<SpectrumWorkspace> workspace;
+    SpectralResult *out = nullptr;
+    bool heart = false;
+    double breath = 0;
+    StaticSemaphore_t semaphoreControl;
+    SemaphoreHandle_t available = nullptr;
+    StaticTask_t taskControl;
+    static constexpr size_t stackBytes = 7168;
+    std::unique_ptr<StackType_t[]> stack;
+    TaskHandle_t task = nullptr;
+    uint32_t minimum = 0;
+
+    void run() {
+        for (;;) {
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            const Samples &phase = workspace->selected;
+            out->found = heart ? cardiac_peak(*workspace, phase, breath, out->hz, out->strength)
+                               : breathing_peak(*workspace, phase, out->hz, out->strength);
+            minimum = uxTaskGetStackHighWaterMark(nullptr);
+            xSemaphoreGive(available);
+        }
+    }
+  public:
+    bool reserve() {
+        workspace.reset(new(std::nothrow) SpectrumWorkspace(sharedFft));
+        stack.reset(new(std::nothrow) StackType_t[stackBytes/sizeof(StackType_t)]);
+        return workspace && stack && workspace->reserve();
+    }
+    bool setup() {
+        available = xSemaphoreCreateBinaryStatic(&semaphoreControl);
+        if (!available) return false;
+        xSemaphoreGive(available);
+        task = xTaskCreateStaticPinnedToCore([](void *self) {
+            static_cast<RadarSpectrumAssistant *>(self)->run();
+        }, "hrs-spectrum", stackBytes, this, 1, stack.get(), &taskControl, xPortGetCoreID());
+        return task != nullptr;
+    }
+    Samples *acquire() override { return xSemaphoreTake(available, 0) ? &workspace->selected : nullptr; }
+    void start(bool isHeart, double rr, SpectralResult &result) override {
+        heart = isHeart;
+        breath = rr;
+        out = &result;
+        xTaskNotifyGive(task);
+    }
+    void finish() override {
+        xSemaphoreTake(available, portMAX_DELAY);
+        xSemaphoreGive(available);
+    }
+    uint32_t watermark() const { return minimum; }
+} spectrumAssistant;
+
+void dspWorker(void *) {
+    uint32_t epoch = 0;
+    for (;;) {
+        uint8_t i;
+        xQueueReceive(workSlots, &i, portMAX_DELAY);
+        auto &slot = getSlot(i);
+        if (slot.epoch != epoch) {
+            monitor->reset_vitals(slot.clear_metrics);
+            epoch = slot.epoch;
+        }
+#ifdef HRS_HIL
+        hil_trace.append = hil_trace.rank = hil_trace.breath = hil_trace.heart = 0;
+        hil_trace.iterations[0] = hil_trace.iterations[1] = 0;
+#endif
+        const uint32_t begin = micros();
+        monitor->measure_vitals(slot.measurement, slot.input);
+        slot.work = micros()-begin;
+        slot.peak = monitor->peak_history_bytes();
+        slot.overruns = monitor->history_overflow_count();
+        slot.stack = uxTaskGetStackHighWaterMark(nullptr);
+        slot.helper_stack = spectrumAssistant.watermark();
+#ifdef HRS_HIL
+        slot.stage.append = hil_trace.append;
+        slot.stage.rank = hil_trace.rank;
+        slot.stage.breath = hil_trace.breath;
+        slot.stage.heart = hil_trace.heart;
+        slot.stage.iterations[0] = hil_trace.iterations[0];
+        slot.stage.iterations[1] = hil_trace.iterations[1];
+#endif
+        xQueueSend(doneSlots, &i, portMAX_DELAY);
+        vTaskDelay(1);
+    }
+}
+
+bool startPipeline() {
+    freeSlots = xQueueCreateStatic(slotCount, sizeof(uint8_t), queueBytes[0], &queueControls[0]);
+    workSlots = xQueueCreateStatic(slotCount, sizeof(uint8_t), queueBytes[1], &queueControls[1]);
+    doneSlots = xQueueCreateStatic(slotCount, sizeof(uint8_t), queueBytes[2], &queueControls[2]);
+    if (!freeSlots || !workSlots || !doneSlots) {
+        profileState = "PIPELINE_QUEUE_ERROR";
+        return false;
+    }
+    fftMutex = xSemaphoreCreateMutexStatic(&fftMutexControl);
+    if (!fftMutex) {
+        profileState = "PIPELINE_FFT_MUTEX_ERROR";
+        return false;
+    }
+    sharedFft.lock = [] { xSemaphoreTake(fftMutex, portMAX_DELAY); };
+    sharedFft.unlock = [] { xSemaphoreGive(fftMutex); };
+    vTaskPrioritySet(nullptr, 3);
+    if (!spectrumAssistant.setup()) {
+        profileState = "PIPELINE_SPECTRUM_TASK_ERROR";
+        return false;
+    }
+    monitor->set_spectrum_assistant(&spectrumAssistant);
+    if (!xTaskCreateStaticPinnedToCore(dspWorker, "hrs-vitals", sizeof(workerWords), nullptr, 1,
+                                     workerWords, &workerControl, 0)) {
+        profileState = "PIPELINE_TASK_ERROR";
+        return false;
+    }
+    for (uint8_t i = 0; i < slotCount; ++i)
+        xQueueSend(freeSlots, &i, 0);
+    return true;
+}
+
+uint32_t u32(const uint8_t *p) {
+    return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
+}
+void emit(uint8_t channel, const uint8_t *data, uint16_t size) {
+    uint32_t s = seq++;
+    const uint8_t header[] = {'R','8','B','R', channel, uint8_t(size), uint8_t(size>>8),
+                              uint8_t(s), uint8_t(s>>8), uint8_t(s>>16), uint8_t(s>>24)};
+    Serial.write(header, sizeof(header));
+    Serial.write(data, size);
+}
+void note(const char *msg) {
+    emit(0, reinterpret_cast<const uint8_t *>(msg), strlen(msg));
+}
+void reply(const char *cmd, const char *line, bool ok) {
+    char out[448];
+    int n = snprintf(out, sizeof(out), "%s\r\n%s\n%s\nmmwDemo:/>\n",
+                     cmd, line, ok ? "Done" : "Error -1");
+    if (n > 0 && size_t(n) < sizeof(out))
+        emit(1, reinterpret_cast<const uint8_t *>(out), uint16_t(n));
+}
+void loadProfile() {
+    // Use the unused SPIFFS slot without changing partition addresses.
+    // Its contents are an HRP2 blob, not a mounted filesystem.
+    auto part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS, "spiffs");
+    if (!part) return;
+    const void *mapped = nullptr;
+    if (esp_partition_mmap(part, 0, part->size, SPI_FLASH_MMAP_DATA, &mapped, &profileMapping) != ESP_OK) {
+        profileState = "PROFILE_MAP_ERROR";
+        return;
+    }
+    const auto *base = static_cast<const uint8_t *>(mapped);
+#ifdef HRS_HIL
+    centeredBase = base;
+    centeredSize = part->size;
+#endif
+    if (load_partition_profile(base, part->size, profile)) {
+        monitor.reset(new(std::nothrow) Processor(profile, workspace, history));
+        profileState = "PROCESSOR_RESOURCE_ERROR";
+        if (monitor && !monitor->initialized()) {
+            profileState = "PROCESSOR_PART_RESOURCE_ERROR";
+            monitor.reset();
+        }
+        if (monitor) profileState = "READY";
+    } else if (part->size >= 4 && memcmp(base, "HRP2", 4) == 0) {
+        profileState = "PROFILE_INVALID";
+    }
+    if (!monitor) {
+#ifdef HRS_HIL
+        centeredBase = nullptr;
+#endif
+        spi_flash_munmap(profileMapping);
+    }
+}
+
+bool reserveHistory() {
+    for (unsigned i = 0; i < history.banks; ++i) {
+        banks[i].reset(new(std::nothrow) HistoryStorage::Block[history.bank_blocks]);
+        history.bank[i] = banks[i].get();
+        if (!banks[i]) {
+            profileState = "HISTORY_BANK_RESOURCE_ERROR";
+            constexpr auto dram = MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL;
+            resourceStage = i+1;
+            resourceFree = heap_caps_get_free_size(dram);
+            resourceLargest = heap_caps_get_largest_free_block(dram);
+            for (auto &bank : banks) bank.reset();
+            return false;
+        }
+    }
+    return true;
+}
+
+void resetInput() {
+    haveRadarFrame = false;
+    ++streamEpoch;
+    if (monitor) monitor->reset_spatial();
+}
+void disconnectStream() {
+    pendingSize = 0;
+    resetInput();
+}
+void resetRadar() {
+    running = false;
+    disconnectStream();
+    for (unsigned pin : {21u, 32u, 5u}) {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, LOW);
+    }
+    delay(30);
+    digitalWrite(32, HIGH);
+    delay(30);
+    digitalWrite(21, HIGH);
+    delay(30);
+    uart_flush_input(cliPort);
+    uart_flush_input(dataPort);
+    boot = millis();
+    configIndex = 0;
+    cliReplySize = 0;
+    waiting = false;
+}
+bool startUart(uart_port_t port, int baud, int tx, int rx, int bytes, QueueHandle_t *events) {
+    uart_config_t cfg{};
+    cfg.baud_rate = baud;
+    cfg.data_bits = UART_DATA_8_BITS;
+    cfg.parity = UART_PARITY_DISABLE;
+    cfg.stop_bits = UART_STOP_BITS_1;
+    cfg.flow_ctrl = UART_HW_FLOWCTRL_DISABLE;
+    cfg.source_clk = UART_SCLK_APB;
+    return uart_param_config(port, &cfg) == ESP_OK &&
+           uart_set_pin(port, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK &&
+           uart_driver_install(port, bytes, 0, 8, events, 0) == ESP_OK;
+}
+void readEvents(uart_port_t port, QueueHandle_t events) {
+    uart_event_t event;
+    while (xQueueReceive(events, &event, 0) == pdTRUE) {
+        if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
+            ++overflows;
+            uart_flush_input(port);
+            xQueueReset(events);
+            if (port == dataPort) disconnectStream();
+            note(port == cliPort ? "CLI_OVERFLOW" : "DATA_OVERFLOW");
+        } else if (port == dataPort && (event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR)) {
+            ++badFrames;
+            disconnectStream();
+        }
+    }
+}
+void autoConfig() {
+    if (configIndex >= SENSOR_PROFILE_COUNT || millis() - boot < 2500) return;
+    if (waiting) {
+        if (millis() - sentAt > 7000) {
+            configIndex = SENSOR_PROFILE_COUNT;
+            waiting = false;
+            note("PRODUCT_AUTOSTART_FAILED");
+        }
+        return;
+    }
+    const char *line = SENSOR_PROFILE[configIndex];
+    uart_write_bytes(cliPort, line, strlen(line));
+    uart_write_bytes(cliPort, "\r\n", 2);
+    sentAt = millis();
+    waiting = true;
+    cliReplySize = 0;
+}
+void pumpCli() {
+    readEvents(cliPort, cliEvents);
+    uint8_t chunk[128];
+    int n;
+    while ((n = uart_read_bytes(cliPort, chunk, sizeof(chunk), 0)) > 0) {
+        emit(1, chunk, n);
+        if (!waiting) continue;
+        for (int i = 0; i < n; ++i) {
+            if (cliReplySize == sizeof(cliReply)) {
+                memmove(cliReply, cliReply + cliReplySize - 8, 8);
+                cliReplySize = 8;
+            }
+            cliReply[cliReplySize++] = char(chunk[i]);
+            if (cliReplySize >= 4 && !memcmp(cliReply+cliReplySize-4, "Done", 4)) {
+                waiting = false;
+                if (++configIndex >= SENSOR_PROFILE_COUNT) running = true;
+                break;
+            }
+        }
+    }
+}
+void emitMeasurement(char (&line)[100], int n) {
+    if (n <= 0 || size_t(n)+11 > sizeof(line)) return;
+    auto crc = crc32_ieee(reinterpret_cast<const uint8_t *>(line), size_t(n));
+    n += snprintf(line+n, sizeof(line)-n, "*%08lx\n", (unsigned long)crc);
+    emit(2, reinterpret_cast<const uint8_t *>(line), n);
+}
+uint32_t publishScene(const Measurement &m, uint32_t accepted, unsigned depth) {
+    char line[100];
+    const uint32_t elapsed = micros()-accepted;
+    emitMeasurement(line, snprintf(line, sizeof(line), "BP2,%lu,%d,%d,%lu,%u", (unsigned long)m.frame,
+                                   m.presence, m.fall, (unsigned long)elapsed, depth));
+    return elapsed;
+}
+void publishVitals(const Measurement &m, uint32_t elapsed, bool dropped) {
+    char line[100];
+    emitMeasurement(line, snprintf(line, sizeof(line), "BV2,%lu,%d,%d,%lu,%d", (unsigned long)m.frame,
+                                   wire_rate(m.rates.heart), wire_rate(m.rates.breath),
+                                   (unsigned long)elapsed, int(dropped)));
+}
+void publishFrame(const DspSlot &slot) {
+    const Measurement &m = slot.measurement;
+    const uint32_t elapsed = micros()-slot.accepted;
+    ++frames;
+    worstUs = std::max(worstUs, elapsed);
+    workerStack = slot.stack;
+    helperStack = slot.helper_stack;
+    historyOverruns = slot.overruns;
+    historyPeak = slot.peak;
+    publishVitals(m, elapsed, false);
+#ifdef HRS_HIL
+    if (hilActive) {
+        if (hilHaveFrame && m.frame-hilLast != 1) ++hilGaps;
+        hilHaveFrame = true;
+        hilLast = m.frame;
+        char result[256];
+        constexpr auto dram = MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL;
+        const auto loopStack = uint32_t(uxTaskGetStackHighWaterMark(nullptr));
+        const uint32_t stackMin = std::min({slot.stack, loopStack, slot.helper_stack ? slot.helper_stack : UINT32_MAX});
+        snprintf(result, sizeof(result), "HI2,%lu,%lu,%u,%u,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu,%lu",
+                 (unsigned long)m.frame, (unsigned long)elapsed,
+                 unsigned(stackMin),
+                 unsigned(heap_caps_get_minimum_free_size(dram)),
+                 (unsigned long)hilGaps, (unsigned long)(overflows+queueDrops), (unsigned long)badFrames,
+                 (unsigned long)slot.overruns, (unsigned long)slot.peak,
+                 (unsigned long)slot.stage.spatial, (unsigned long)slot.stage.append, (unsigned long)slot.stage.rank,
+                 (unsigned long)slot.stage.breath, (unsigned long)slot.stage.heart,
+                 (unsigned long)(slot.stage.iterations[0]+slot.stage.iterations[1]),
+                 (unsigned long)slot.front, (unsigned long)slot.work,
+                 (unsigned long)queuePeak, (unsigned long)slot.payload_crc,
+                 (unsigned long)loopStack, (unsigned long)slot.stack, (unsigned long)slot.helper_stack,
+                 (unsigned long)slot.stage.iterations[1]);
+        note(result);
+    }
+#endif
+}
+void drainResults() {
+    if (!pipelineReady) return;
+    uint8_t i;
+    while (xQueueReceive(doneSlots, &i, 0) == pdTRUE) {
+        publishFrame(getSlot(i));
+        --queued;
+        xQueueSend(freeSlots, &i, 0);
+    }
+}
+
+void frame(const uint8_t *packet, size_t bytes) {
+    if (!pipelineReady) return;
+    const uint32_t captureStart = micros();
+    drainResults();
+    uint8_t i;
+    const bool haveSlot = xQueueReceive(freeSlots, &i, 0) == pdTRUE;
+    DspSlot *slot = haveSlot ? &getSlot(i) : nullptr;
+    Measurement discarded;
+    auto &measurement = slot ? slot->measurement : discarded;
+#ifdef HRS_HIL
+    hil_trace.spatial = 0;
+#endif
+    if (!monitor->decode_spatial(packet, bytes, measurement, slot ? &slot->input : nullptr)) {
+        ++badFrames;
+        resetInput();
+        if (haveSlot) xQueueSend(freeSlots, &i, 0);
+#ifdef HRS_HIL
+        if (hilActive) note("HIL_ERROR invalid TI packet");
 #else
-#define RAW_LOCK (void)0
+        note("RADAR_BAD_FRAME");
 #endif
-static void clearRawUnlocked(){rawDropped+=rawCount;rawHead=rawCount=rawOffset=0;}
-static void clearRaw(){RAW_LOCK;clearRawUnlocked();}
-static bool enableRaw(){
- RAW_LOCK;
- #ifdef HRS_HYBRID
- constexpr size_t initial=8192; // 6,144-byte IQ plus typical point TLVs
- #else
- constexpr size_t initial=24576;
- #endif
- for(unsigned i=0;i<2;++i)if(!rawFrames[i]){
-  rawFrames[i]=(uint8_t *)malloc(initial);
-  rawCapacity[i]=rawFrames[i]?initial:0;
- }
- if(rawFrames[0]&&rawFrames[1])return true;
- for(auto &buffer:rawFrames){free(buffer);buffer=nullptr;}
- return false;
-}
-static void disableRaw(){
- RAW_LOCK;rawEnabled=false;clearRawUnlocked();
- for(auto &buffer:rawFrames){free(buffer);buffer=nullptr;}
-}
-#ifdef HRS_HYBRID
-static void resetProcessing(){hybrid_break();}
+        return;
+    }
+#ifndef HRS_HIL
+    const uint32_t f = measurement.frame;
+    if (haveRadarFrame && f-lastRadarFrame != 1) {
+        ++frameGaps;
+        char gap[76];
+        snprintf(gap, sizeof(gap), "RADAR_FRAME_GAP previous=%lu received=%lu",
+                 (unsigned long)lastRadarFrame, (unsigned long)f);
+        note(gap);
+    }
+    lastRadarFrame = f;
+    haveRadarFrame = true;
+#endif
+    const uint32_t front = publishScene(measurement, captureStart, queued+unsigned(haveSlot));
+    worstFrontUs = std::max(worstFrontUs, front);
+    if (!slot) {
+        ++queueDrops;
+        ++streamEpoch;  // Only the worker missed a frame. Do not reset spatial evidence.
+        publishVitals(measurement, micros()-captureStart, true);
+#ifdef HRS_HIL
+        if (hilActive) note("HIL_ERROR DSP queue full");
 #else
-static void resetProcessing(){pm_reset();bedFall.breakStream();}
+        note("RADAR_VITALS_QUEUE_FULL");
 #endif
-static uint32_t bootTime=0,automaticDeadline=0;static int automaticIndex=0;
-static void emit(uint8_t channel,const uint8_t *data,uint16_t n){
- #ifdef HRS_HYBRID
- MutexGuard txGuard(txMutex);
- #endif
- uint8_t h[11]={'R','8','B','R',channel,(uint8_t)n,(uint8_t)(n>>8),(uint8_t)bridgeSeq,(uint8_t)(bridgeSeq>>8),(uint8_t)(bridgeSeq>>16),(uint8_t)(bridgeSeq>>24)};
- bridgeSeq++;Serial.write(h,sizeof(h));if(n)Serial.write(data,n);
-}
-static void note(const char *s){emit(0,(const uint8_t *)s,strlen(s));}
-static void reply(const char *cmd,bool ok,const char *detail=""){
- char b[512];int n=snprintf(b,sizeof(b),"%s\r\n%s\n%s\nmmwDemo:/>\n",cmd,detail,ok?"Done":"Error -1");emit(1,(const uint8_t *)b,n);
-}
-static uint32_t crc32(const uint8_t *p,size_t n){uint32_t crc=0xffffffff;while(n--){crc^=*p++;for(int i=0;i<8;i++)crc=(crc>>1)^((crc&1)?0xedb88320:0);}return ~crc;}
-static void enqueueRaw(const uint8_t *data,size_t total,uint32_t frame){
- RAW_LOCK;
- if(!rawEnabled)return;
- if(rawCount==2){rawDropped++;return;}
- unsigned slot=(rawHead+rawCount)%2;
- if(total>rawCapacity[slot]){
-  const size_t capacity=std::max(total,size_t(8192));
-  uint8_t *larger=(uint8_t *)realloc(rawFrames[slot],capacity);
-  if(!larger){rawDropped++;return;}
-  rawFrames[slot]=larger;rawCapacity[slot]=capacity;
- }
- memcpy(rawFrames[slot],data,total);
- rawLengths[slot]=total;rawIds[slot]=frame;rawCrcs[slot]=crc32(data,total);rawCount++;
-}
-static void pumpRaw(){
- RAW_LOCK;
- if(!rawCount)return;
- size_t n=min((size_t)512,(size_t)(rawLengths[rawHead]-rawOffset));
- if(Serial.availableForWrite()<(int)(11+20+n+256))return;
- uint8_t chunk[532];memcpy(chunk,"RAW1",4);memcpy(chunk+4,&rawIds[rawHead],4);
- memcpy(chunk+8,&rawLengths[rawHead],4);memcpy(chunk+12,&rawOffset,4);memcpy(chunk+16,&rawCrcs[rawHead],4);
- memcpy(chunk+20,rawFrames[rawHead]+rawOffset,n);emit(3,chunk,n+20);rawOffset+=n;
- if(rawOffset==rawLengths[rawHead]){rawOffset=0;rawHead=(rawHead+1)%2;rawCount--;rawSent++;}
-}
-#ifdef HRS_HYBRID
-// USB TX runs while the sensor task beamforms a five-frame block on the other core.
-static void rawTransmitter(void *) {
- for(;;){
-  for(int i=0;i<6;++i) pumpRaw();
-  vTaskDelay(1);
- }
-}
+        return;
+    }
+    slot->epoch = streamEpoch;
+    slot->clear_metrics = resetWorkerMetrics;
+    resetWorkerMetrics = false;
+    slot->accepted = captureStart;
+    slot->front = front;
+#ifdef HRS_HIL
+    slot->stage.spatial = hil_trace.spatial;
+    slot->payload_crc = crc32_ieee(packet, bytes);
 #endif
-static void resetRadar(bool flashing){
- measuring=false;pendingLength=0;clearRaw();resetProcessing();
- digitalWrite(21,LOW);digitalWrite(32,LOW);digitalWrite(5,LOW);
- pinMode(21,OUTPUT);pinMode(32,OUTPUT);pinMode(5,OUTPUT);
- if(flashing)digitalWrite(5,HIGH);
- delay(30);digitalWrite(32,HIGH);delay(30);digitalWrite(21,HIGH);delay(30);
- bootTime=millis();automaticIndex=0;autoWaiting=false;replyLength=0;
- note(flashing?"FLASH_MODE_CANDIDATE":"VENDOR_RUN_RESET");
+    queuePeak = std::max(queuePeak, ++queued);
+    xQueueSend(workSlots, &i, 0);
 }
-static bool initUart(uart_port_t port,int baud,int tx,int rx,QueueHandle_t *q){
- uart_config_t c={};c.baud_rate=baud;c.data_bits=UART_DATA_8_BITS;c.parity=UART_PARITY_DISABLE;c.stop_bits=UART_STOP_BITS_1;c.flow_ctrl=UART_HW_FLOWCTRL_DISABLE;c.source_clk=UART_SCLK_APB;
- #ifdef HRS_HYBRID
- const int rxBytes=port==UART_NUM_1 ? 2048 : 32768;
- #else
- const int rxBytes=32768;
- #endif
- return uart_param_config(port,&c)==ESP_OK&&uart_set_pin(port,tx,rx,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE)==ESP_OK&&uart_driver_install(port,rxBytes,0,32,q,0)==ESP_OK;
+
+void finalizePending() {
+    size_t pos = 0;
+    while (pendingSize - pos >= sizeof(magic)) {
+        if (memcmp(pending+pos, magic, sizeof(magic))) {
+            ++pos;
+            continue;
+        }
+        if (pendingSize-pos < 40) break;
+        unsigned bytes = u32(pending+pos+12);
+        if (bytes < 40 || bytes > sizeof(pending)) {
+            ++badFrames;
+            resetInput();
+            note("RADAR_BAD_LENGTH");
+            ++pos;
+            continue;
+        }
+        if (pendingSize-pos < bytes) break;
+        frame(pending+pos, bytes);
+        pos += bytes;
+    }
+    if (pos) {
+        pendingSize -= pos;
+        memmove(pending, pending+pos, pendingSize);
+    }
 }
-static uint32_t u32(const uint8_t *p){uint32_t v;memcpy(&v,p,4);return v;}
-static void processFrame(const uint8_t *data,size_t total){
- uint32_t count=u32(data+28),tlvs=u32(data+32);const PMPoint *points=nullptr;const int16_t *iq=nullptr;size_t pos=40;
- if(count>512||tlvs>16){badFrames++;resetProcessing();return;}
- for(uint32_t i=0;i<tlvs;i++){
-  if(pos+8>total){badFrames++;resetProcessing();return;}
-  uint32_t type=u32(data+pos),length=u32(data+pos+4);pos+=8;
-  if(pos+length>total){badFrames++;resetProcessing();return;}
-  if(type==1){if(length!=count*16){badFrames++;resetProcessing();return;}points=(const PMPoint *)(data+pos);}
-  if(type==8){if(length!=128*12*4){badFrames++;resetProcessing();return;}iq=(const int16_t *)(data+pos);}
-  pos+=length;
- }
- if(!iq||(count&&!points)){badFrames++;resetProcessing();return;}
- const uint32_t begin=micros(),frame=u32(data+20);
-#ifdef HRS_HYBRID
- const auto state=hybrid_step(frame,iq,points,count);
- #ifdef HRS_REPLAY_ONLY
- const bool routed=replayRoute;
- #else
- const bool routed=true;
- #endif
- const int presence=routed && state.alarm==1 ? 0 : state.presence;
- if (rawEnabled && !rawForInstallation && presence!=1) {
-     RAW_LOCK;
-     clearRawUnlocked();
- }
- #ifndef HRS_REPLAY_ONLY
- installation.capture(frame);
- #endif
- char line[256];
- int n=snprintf(line,sizeof(line),"HB1,%lu,%d,%d,%d,%lu,%lu,%lu",(unsigned long)frame,
-     presence,state.alarm,state.event,(unsigned long)state.motion_frame,
-     (unsigned long)state.hold_frames,(unsigned long)(micros()-begin));
+void pumpData() {
+    readEvents(dataPort, dataEvents);
+    for (unsigned i = 0; i < 4; ++i) {
+        int n = uart_read_bytes(dataPort, pending+pendingSize, sizeof(pending)-pendingSize, 0);
+        if (n <= 0) break;
+        pendingSize += size_t(n);
+        finalizePending();
+    }
+}
+void commandLine(const char *s) {
+#ifdef HRS_HIL
+    if (!strncmp(s, "HIL START ", 10)) {
+        hilActive = false;
+        const bool forward = !strcmp(s+10, "forward");
+        const uint8_t *base = forward ? hil_forward_start : centeredBase;
+        const size_t size = forward ? size_t(hil_forward_end-hil_forward_start) : centeredSize;
+        Profile next;
+        if (!pipelineReady) {
+            char result[130];
+            snprintf(result, sizeof(result), "HIL_ERROR %s heap=%u largest=%u stage=%u at_fail=%u/%u",
+                     profileState, unsigned(ESP.getFreeHeap()), unsigned(ESP.getMaxAllocHeap()),
+                     resourceStage, resourceFree, resourceLargest);
+            note(result);
+            return;
+        }
+        if ((!forward && strcmp(s+10, "centered")) || queued ||
+            !load_partition_profile(base, size, next)) {
+            note("HIL_ERROR profile unavailable");
+            return;
+        }
+        profile = next;
+        resetInput();
+        resetWorkerMetrics = true;
+        pendingSize = hilExpected = hilHeaderSize = hilStreamRemaining = hilSegment = hilGaps = overflows = badFrames = worstUs = frames = 0;
+        queueDrops = queuePeak = worstFrontUs = historyPeak = historyOverruns = 0;
+        hilHaveFrame = false;
+        hilActive = true;
+        char result[40];
+        snprintf(result, sizeof(result), "HIL_READY,%08lx", (unsigned long)u32(base+8));
+        note(result);
+        return;
+    }
+    if (hilActive && !strncmp(s, "HIL FRAME ", 10)) {
+        char *end = nullptr;
+        unsigned long n = strtoul(s+10, &end, 10);
+        if (*end || n < 40 || n > sizeof(pending)) {
+            note("HIL_ERROR invalid byte count");
+            return;
+        }
+        pendingSize = 0;
+        hilExpected = size_t(n);
+        hilBegin = millis();
+        note("HIL_RX");
+        return;
+    }
+    if (hilActive && !strncmp(s, "HIL STREAM ", 11)) {
+        char *end = nullptr;
+        unsigned long count = strtoul(s+11, &end, 10);
+        unsigned long segment = count;
+        if (*end == ' ') segment = strtoul(end+1, &end, 10);
+        if (*end || count < 1 || count > 100000 || !segment || count % segment) {
+            note("HIL_ERROR invalid stream frame count");
+            return;
+        }
+        pendingSize = 0;
+        hilHeaderSize = 0;
+        hilStreamRemaining = count;
+        hilSegment = segment;
+        char result[40];
+        snprintf(result, sizeof(result), "HIL_RX,%u", unsigned(hilRxCapacity));
+        note(result);
+        return;
+    }
+#endif
+    if (!strcmp(s, "PING")) {
+        note("PONG");
+    } else if (!strcmp(s, "RESET_RUN") && uartReady) {
+        resetRadar();
+        note("VENDOR_RUN_RESET");
+    } else if (!strcmp(s, "C:profileStatus") || !strcmp(s, "C:emptyStatus") ||
+               !strcmp(s, "C:patientMonitorStatus")) {
+        char info[370];
+        constexpr auto dram = MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL;
+        snprintf(info, sizeof(info),
+                 "HRS_GUI2 state=%s radar=%s frames=%lu bad=%lu overflow=%lu history_overrun=%lu history_peak=%lu "
+                 "max_us=%lu dram_free=%u dram_min=%u largest=%u stack_free=%u bt_release=%d gaps=%lu data_rx=%d "
+                 "front_us=%lu queue_peak=%lu queue_drop=%lu worker_stack=%lu wire=2 queue_depth=%lu queue_capacity=%u helper_stack=%lu",
+                 profileState, running ? "RUN" : "WAIT", (unsigned long)frames, (unsigned long)badFrames,
+                 (unsigned long)overflows, (unsigned long)historyOverruns,
+                 (unsigned long)historyPeak, (unsigned long)worstUs, unsigned(heap_caps_get_free_size(dram)),
+                 unsigned(heap_caps_get_minimum_free_size(dram)),
+                 unsigned(heap_caps_get_largest_free_block(dram)),
+                 unsigned(uxTaskGetStackHighWaterMark(nullptr)), int(btRelease),
+                 (unsigned long)frameGaps, dataRxCapacity,
+                 (unsigned long)worstFrontUs, (unsigned long)queuePeak, (unsigned long)queueDrops,
+                 (unsigned long)workerStack, (unsigned long)queued, slotCount, (unsigned long)helperStack);
+        reply(s+2, info, true);
+    } else if (*s) {
+        reply("unsupported", "PROVISION_HRP2_OFFLINE", false);
+    }
+}
+} // namespace
+
+void setup() {
+    // The Arduino ESP32 core otherwise retains the BT reservation even when
+    // this product never initializes Bluetooth. Release before allocating.
+    btRelease = esp_bt_mem_release(ESP_BT_MODE_BTDM);
+#ifdef HRS_HIL
+    hilRxCapacity = 8192;
+    Serial.setRxBufferSize(hilRxCapacity);
 #else
-#ifdef HRS_SERVER_EMPTY
- PMResult p=bedFall.measure(frame,iq,points,count);
- char line[128];int n=snprintf(line,sizeof(line),"BM1,%lu,%d,%d,%d,%d",
-     (unsigned long)frame,p.heart10,p.breath10,p.presence,p.fall);
+    Serial.setRxBufferSize(512);
+#endif
+    Serial.setTxBufferSize(1024);
+    Serial.begin(921600);
+#ifdef HRS_HIL
+    note("HIL_BOOT");
+#endif
+    const bool spectrumMemory = workspace.reserve() && spectrumAssistant.reserve();
+    if (spectrumMemory) loadProfile();
+    else profileState = "SPECTRUM_MEMORY_ERROR";
+#ifndef HRS_HIL
+    // A dedicated input core drains this ring while DSP is busy.
+    uartReady = startUart(cliPort, 115200, 10, 9, 1024, &cliEvents) &&
+                startUart(dataPort, 921600, UART_PIN_NO_CHANGE, 18, dataRxCapacity, &dataEvents);
+#endif
+    // Reserve large workspaces and UART rings, then the queue and segmented history.
+    delay(20); // Let the SDK finish releasing transient startup allocations.
+    if (monitor && reserveHistory()) {
+        pipelineReady = startPipeline();
+    }
+#ifdef HRS_HIL
+    note(pipelineReady ? "HRS_HIL2" : profileState);
 #else
- PMResult p=pm_step(frame,iq,12,points,count,.09384014489f);
- p.fall=bedFall.update(frame,iq,points,count);
- const uint32_t duration=micros()-begin;
- char line[256];int n=snprintf(line,sizeof(line),"PM1,%lu,%lu,%lu,%d,%d,%d,%d,%d,%d,%lu,%lu,262145",(unsigned long)p.frame,(unsigned long)millis(),(unsigned long)p.vital_seq,p.heart10,p.breath10,p.presence,p.fall,p.quality,p.range_mm,(unsigned long)p.revision,(unsigned long)duration);
-#endif
-#endif
- if(n>0&&n<220){uint32_t crc=crc32((uint8_t *)line,n);n+=snprintf(line+n,sizeof(line)-n,"*%08lx\n",(unsigned long)crc);emit(2,(const uint8_t *)line,n);}
- #ifdef HRS_HYBRID
- // Emit the state first. The raw transmitter can only acquire this packet after HB1.
- if (rawForInstallation || presence==1) enqueueRaw(data,total,frame);
- #else
- enqueueRaw(data,total,frame);
- #endif
- frameCount++;measuring=true;
-}
-static void processData(const uint8_t *data,size_t n){
- static const uint8_t magic[8]={2,1,4,3,6,5,8,7};
- if(n+pendingLength>sizeof(pending)){pendingLength=0;badFrames++;resetProcessing();}
- memcpy(pending+pendingLength,data,n);pendingLength+=n;
- while(pendingLength>=40){
-  size_t start=0;while(start+8<=pendingLength&&memcmp(pending+start,magic,8))start++;
-  if(start){memmove(pending,pending+start,pendingLength-start);pendingLength-=start;}
-  if(pendingLength<40)return;
-  uint32_t length=u32(pending+12);
-  if(length<40||length>sizeof(pending)){memmove(pending,pending+1,--pendingLength);badFrames++;resetProcessing();continue;}
-  if(pendingLength<length)return;
-  processFrame(pending,length);memmove(pending,pending+length,pendingLength-length);pendingLength-=length;
- }
-}
-static void pump(uart_port_t port,uint8_t channel,QueueHandle_t q){
- uart_event_t event;
- while(xQueueReceive(q,&event,0)==pdTRUE){
-  if(event.type==UART_FIFO_OVF||event.type==UART_BUFFER_FULL){overflows++;pendingLength=0;resetProcessing();note(channel==1?"CLI_OVERFLOW":"DATA_OVERFLOW");}
-  if(event.type==UART_FRAME_ERR||event.type==UART_PARITY_ERR)note(channel==1?"CLI_FRAMING_ERROR":"DATA_FRAMING_ERROR");
- }
- uint8_t b[1024];int n;
- while((n=uart_read_bytes(port,b,sizeof(b),0))>0){
-  if(channel==1){
-   emit(1,b,n);
-   if(!hostOwned&&automaticIndex<SENSOR_PROFILE_COUNT){
-    size_t copy=min((size_t)n,sizeof(automaticReply)-1-replyLength);memcpy(automaticReply+replyLength,b,copy);replyLength+=copy;automaticReply[replyLength]=0;
-    if(autoWaiting&&strstr(automaticReply,"Done")){autoWaiting=false;automaticIndex++;replyLength=0;}
-   }
-  }else if(productMode&&!maintenance)processData(b,n);else emit(2,b,n);
- }
-}
-static void automaticConfiguration(){
- if(hostOwned||maintenance||!productMode||millis()-bootTime<2500||automaticIndex>=SENSOR_PROFILE_COUNT)return;
- if(autoWaiting){if((int32_t)(millis()-automaticDeadline)>0){hostOwned=true;note("PRODUCT_AUTOSTART_FAILED");}return;}
- const char *line=SENSOR_PROFILE[automaticIndex];uart_write_bytes(UART_NUM_1,line,strlen(line));uart_write_bytes(UART_NUM_1,"\r\n",2);replyLength=0;automaticReply[0]=0;autoWaiting=true;automaticDeadline=millis()+7000;
-}
-static void handleCommand(char *s){
- if(!strcmp(s,"PING")){note("PONG");return;}
-#ifdef HRS_SERVER_EMPTY
- if(!strcmp(s,"C:emptyStatus")){
-   char state[128];bedFall.status(state,sizeof(state));reply("emptyStatus",true,state);
- }else if(!strncmp(s,"C:emptyStart ",13)){
-   reply(s+2,bedFall.start(s+13));
- }else if(*s){
-   reply("unsupported",false,"ONLY_EMPTY_CALIBRATION");
- }
- return;
-#else
- if(!strcmp(s,"MODE:BRIDGE")){disableRaw();maintenance=true;productMode=false;hostOwned=true;pendingLength=0;resetProcessing();note("BRIDGE_MODE_READY");return;}
- if(!strcmp(s,"MODE:PRODUCT")){disableRaw();maintenance=false;productMode=true;pendingLength=0;resetProcessing();note("PRODUCT_MODE_READY");return;}
- if(!strcmp(s,"BOOT_FLASH")){maintenance=true;productMode=false;hostOwned=true;resetRadar(true);return;}
- if(!strcmp(s,"RESET_RUN")){maintenance=false;productMode=true;hostOwned=false;resetRadar(false);return;}
- if(!strcmp(s,"BREAK")){uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(100));pinMode(10,OUTPUT);digitalWrite(10,LOW);delay(100);digitalWrite(10,HIGH);uart_set_pin(UART_NUM_1,10,9,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE);note("BREAK_SENT");return;}
- if(!strncmp(s,"DATA_BAUD:",10)){int rate=atoi(s+10);if(rate==115200||rate==230400||rate==460800||rate==921600){uart_flush_input(UART_NUM_2);uart_set_baudrate(UART_NUM_2,rate);note("DATA_BAUD_OK");}else note("BAD_BAUD");return;}
- if(!strncmp(s,"H:",2)){
-  maintenance=true;productMode=false;hostOwned=true;uint8_t bytes[120];unsigned value;size_t n=0;bool ok=((strlen(s)-2)%2==0);
-  for(size_t i=2;ok&&i<strlen(s);i+=2){if(n>=sizeof(bytes)||!isxdigit(s[i])||!isxdigit(s[i+1])||sscanf(s+i,"%2x",&value)!=1)ok=false;else bytes[n++]=(uint8_t)value;}
-  if(ok)uart_write_bytes(UART_NUM_1,bytes,n);else note("BAD_HEX");return;
- }
- if(strncmp(s,"C:",2))return;
- s+=2;
-#ifdef HRS_HYBRID
- if(!strcmp(s,"hybridStatus")){
-  char info[192];
-  const char *phases[]={"NEEDS_SITE","WARMUP","LEARNING","READY","RESOURCE_ERROR"};
-  snprintf(info,sizeof(info),"HB1 %s bootcal=1 ref=1 rawgate=1 mattress=%u progress=%u err=%u dram=%u heap=%u largest=%u",installation.ready?phases[hybrid_boot_phase()]:"NEEDS_SITE",
-           unsigned(installation.ready && installation.mattressReady),hybrid_progress(),hybrid_error(),(unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-           (unsigned)ESP.getFreeHeap(),(unsigned)ESP.getMaxAllocHeap());
-  reply(s,true,info);return;
- }
- if(!strcmp(s,"hybridRefInfo")){
-  char info[160]={};
-  bool ok=installation.describe(info,sizeof(info));reply(s,ok,info);return;
- }
- if(!strncmp(s,"hybridRef ",10)){
-  char id[33];unsigned long offset;int used=0;
-  if(sscanf(s+10,"%32[0-9a-f] %lu%n",id,&offset,&used)!=2 || s[10+used] || strlen(id)!=32) return;
-  uint8_t packet[4+32+4+512];
-  size_t size=installation.readReference(id,offset,packet+40,512);
-  if(size){
-   memcpy(packet,"REF1",4);memcpy(packet+4,id,32);memcpy(packet+36,&offset,4);
-   emit(3,packet,40+size);
-  }
-  return;
- }
- if(!strcmp(s,"bedFallAck")){hybrid_ack();reply(s,true);return;}
- if(!strncmp(s,"hybridSiteBegin ",16)){
-  unsigned long bytes,crc;int used=0;
-  bool ok=sscanf(s+16,"%lu %lx%n",&bytes,&crc,&used)==2 && !s[16+used] && !rawEnabled && installation.start(bytes,crc);
-  reply(s,ok);return;
- }
- if(!strncmp(s,"hybridSiteChunk ",16)){
-  char *end;unsigned long offset=strtoul(s+16,&end,10);
-  reply(s,end>s+16 && *end==' ' && installation.chunk(offset,end+1));return;
- }
- if(!strcmp(s,"hybridSiteCommit")){reply(s,installation.finish());return;}
-#else
- if(!strcmp(s,"bedFallAck")){bedFall.acknowledge();reply(s,true);return;}
- if(!strcmp(s,"bedFallStatus")){char detail[240];bedFall.status(detail,sizeof(detail));reply(s,true,detail);return;}
- if(!strncmp(s,"bedFallCfg ",11)){
-  HrsBedConfig cfg{};int used=0;
-  const int fields=sscanf(s+11,"%lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %lf %n",
-      &cfg.x,&cfg.y,&cfg.z,&cfg.yaw,&cfg.pitch,&cfg.roll,&cfg.left,&cfg.right,&cfg.front,&cfg.back,&cfg.margin,&cfg.height,&used);
-  const bool ok=fields==12&&s[11+used]==0&&bedFall.configure(cfg);
-  reply(s,ok,ok?"BED_FALL_CONFIGURED":"BED_FALL_CONFIG_REJECTED");return;
- }
-#endif
-#ifdef HRS_HYBRID
- if(!strcmp(s,"rawCapture 2")){
-  if(!enableRaw()){reply(s,false,"RAW_BUFFER_ALLOCATION_FAILED");return;}
-  {RAW_LOCK;clearRawUnlocked();rawForInstallation=true;rawEnabled=true;}
-  reply(s,true,"RAW_CAPTURE_INSTALLATION");return;
- }
-#endif
- if(!strcmp(s,"rawCapture 1")||!strcmp(s,"rawCapture 0")){
-#ifdef HRS_HYBRID
-  if(rawForInstallation) clearRaw();
-  rawForInstallation=false;
-#endif
-  if(s[11]=='1'){
-#ifdef HRS_HYBRID
-   // Allocate lazily on the first occupied frame so boot learning has the full heap.
-   RAW_LOCK;
-   rawEnabled=true;
-#else
-   if(!enableRaw()){reply(s,false,"RAW_BUFFER_ALLOCATION_FAILED");return;}
-   rawEnabled=true;
-#endif
-  }else disableRaw();
-  reply(s,true,rawEnabled?"RAW_CAPTURE_ON":"RAW_CAPTURE_OFF");return;
- }
-#ifndef HRS_HYBRID
- if(!strncmp(s,"patientMonitorCfg ",18)){
-  PMConfig c={};unsigned long revision=0;int used=0;
-  int n=sscanf(s+18,"%lu %f %f %f %f %f %f %f %f %f %n",&revision,&c.height,&c.pitch,&c.yaw,&c.left,&c.right,&c.front,&c.back,&c.bed_height,&c.side,&used);c.revision=revision;
-  bool ok=n==10&&s[18+used]==0&&pm_config(&c)==0;pendingLength=0;reply(s,ok);return;
- }
- if(!strcmp(s,"patientMonitorTest")){if(measuring){reply(s,false,"Stop sensor before self-test");return;}bool ok=pm_selftest()==0;reply(s,ok,ok?"PATIENT_SELFTEST PASS":"PATIENT_SELFTEST FAIL");return;}
-#endif
- if(!strcmp(s,"patientMonitorStatus")){char detail[220];snprintf(detail,sizeof(detail),"PATIENT_STATUS product=%d frames=%lu bad=%lu overflow=%lu raw_enabled=%d raw_sent=%lu raw_dropped=%lu raw_queued=%u",productMode,(unsigned long)frameCount,(unsigned long)badFrames,(unsigned long)overflows,rawEnabled,(unsigned long)rawSent,(unsigned long)rawDropped,rawCount);reply(s,true,detail);return;}
- if(!strcmp(s,"bpmCfg -1 0 0 0")){reply(s,true);return;}
- hostOwned=true;autoWaiting=false;
- if(!strcmp(s,"sensorStop")){measuring=false;pendingLength=0;resetProcessing();}
- uart_write_bytes(UART_NUM_1,s,strlen(s));uart_write_bytes(UART_NUM_1,"\r\n",2);
+    note(!uartReady ? "UART_INIT_FAILED" : pipelineReady ?
+         "HRS_GUI2_READY BP2 BV2" : "HRS_GUI2_NO_MEASUREMENTS");
+    if (uartReady) resetRadar();
 #endif
 }
-#ifdef HRS_REPLAY_ONLY
-// The test build owns USB only and never opens or configures the real radar.
-static void replayCommand(const char *line) {
- if(!strcmp(line,"PING")){note("HRS_REPLAY_ONLY RP1");return;}
- if(!strcmp(line,"RP1 ROUTE")){
-  replayRoute=true;
-  {RAW_LOCK;rawEnabled=true;}
-  note("REPLAY_ROUTE_OK");return;
- }
- if(!strcmp(line,"RP1 BELOW OFF")){hybrid_replay_below(false);note("REPLAY_BELOW_OK");return;}
- if(!strcmp(line,"RP1 BELOW ON")){hybrid_replay_below(true);note("REPLAY_BELOW_OK");return;}
- if(!strcmp(line,"RP1 BOOT_STATUS")){
-  char info[96];
-  snprintf(info,sizeof(info),"RP1_BOOT phase=%d progress=%u resource=%u",hybrid_boot_phase(),hybrid_progress(),hybrid_error());
-  note(info);return;
- }
- if(!strcmp(line,"RP1 MEMORY")){
-  char info[128];
-  snprintf(info,sizeof(info),"RP1_MEMORY psram=%lu heap=%lu largest=%lu",
-           (unsigned long)ESP.getPsramSize(),(unsigned long)ESP.getFreeHeap(),
-           (unsigned long)ESP.getMaxAllocHeap());
-  note(info);return;
- }
- char kind[8]={};unsigned long length=0,verify=0;int used=0;
- if(sscanf(line,"RP1 %7s %lu %lx%n",kind,&length,&verify,&used)!=3 || line[used]){
-  note("REPLAY_BAD_HEADER");return;
- }
- const bool boot=!strcmp(kind,"BOOT");
- const bool site=boot||!strcmp(kind,"SITE");
- const bool frame=!strcmp(kind,"FRAME");
- const bool occ=!strcmp(kind,"OCC");
- if((!site&&!frame&&!occ) || (site&&(length<124||length>112*1024)) ||
-    (occ&&(!installation.ready||length<4||length>2048)) ||
-    (frame&&(!installation.ready||length<40||length>sizeof(pending)))){
-  note("REPLAY_BAD_LENGTH_OR_STATE");return;
- }
- if(site){installation.prepareReplay();replay_bed_clear();hybrid_replay_below(true);}
- std::unique_ptr<uint8_t[]> image(site?new(std::nothrow) uint8_t[length]:nullptr);
- if(site&&!image){note("REPLAY_NO_MEMORY");return;}
- uint8_t *data=site?image.get():pending;
- note("REPLAY_SEND");
- if(Serial.readBytes(data,length)!=length || crc32(data,length)!=verify){
-  note("REPLAY_BAD_PAYLOAD");return;
- }
- if(site){note(installation.replaySite(std::move(image),length,boot)?"REPLAY_SITE_OK":"REPLAY_SITE_INVALID");return;}
- if(occ){note(replay_bed_load(data,length)?"REPLAY_OCC_OK":"REPLAY_BAD_OCC");return;}
- static const uint8_t magic[]={2,1,4,3,6,5,8,7};
- if(memcmp(data,magic,sizeof(magic)) || u32(data+12)!=length){note("REPLAY_NOT_TI_PACKET");return;}
- processFrame(data,length);
- note("REPLAY_FRAME_DONE");
-}
+
+void loop() {
+    drainResults();
+    while (Serial.available()) {
+#ifdef HRS_HIL
+        if (hilStreamRemaining) {
+            if (!hilExpected) {
+                auto n = std::min(size_t(Serial.available()), sizeof(hilHeader)-hilHeaderSize);
+                hilHeaderSize += Serial.readBytes(hilHeader+hilHeaderSize, n);
+                if (hilHeaderSize == sizeof(hilHeader)) {
+                    hilHeaderSize = 0;
+                    hilExpected = u32(hilHeader);
+                    hilExpectedCrc = u32(hilHeader+4);
+                    hilBegin = millis();
+                    if (hilExpected < 40 || hilExpected > sizeof(pending)) {
+                        note("HIL_ERROR invalid stream packet length");
+                        hilExpected = hilStreamRemaining = 0;
+                    }
+                }
+            } else {
+                auto n = std::min(size_t(Serial.available()), hilExpected-pendingSize);
+                pendingSize += Serial.readBytes(pending+pendingSize, n);
+                if (pendingSize == hilExpected) {
+                    if (crc32_ieee(pending, pendingSize) == hilExpectedCrc) {
+                        char received[36];
+                        snprintf(received, sizeof(received), "HIL_ACK,%lu", (unsigned long)u32(pending+20));
+                        note(received);
+                        frame(pending, pendingSize);
+                        --hilStreamRemaining;
+                        if (hilStreamRemaining && hilStreamRemaining % hilSegment == 0) resetInput();
+                    } else {
+                        // Invalid transport bytes have no effect on the Processor.
+                        note("HIL_NAK");
+                    }
+                    hilExpected = pendingSize = 0;
+                }
+            }
+            continue;
+        }
+        if (hilExpected) {
+            auto count = std::min(size_t(Serial.available()), hilExpected-pendingSize);
+            pendingSize += Serial.readBytes(pending+pendingSize, count);
+            if (pendingSize == hilExpected) {
+                frame(pending, pendingSize);
+                hilExpected = pendingSize = 0;
+            }
+            continue;
+        }
 #endif
-void setup(){
- Serial.setRxBufferSize(2048);Serial.setTxBufferSize(4096);Serial.begin(921600);delay(500);
-#ifdef HRS_HYBRID
- rawMutex=xSemaphoreCreateMutex();txMutex=xSemaphoreCreateMutex();
- if(!rawMutex||!txMutex) abort();
- #ifdef HRS_REPLAY_ONLY
- Serial.setTimeout(2000);
- if(xTaskCreatePinnedToCore(rawTransmitter,"hrs-raw-tx",3072,nullptr,2,nullptr,0)!=pdPASS) abort();
- note("HRS_REPLAY_ONLY RP1");
- return;
- #else
- installation.begin();
- #endif
-#else
- bedFall.begin();
-#ifdef HRS_SERVER_EMPTY
- const PMConfig site=bedFall.vitalGeometry();
- if(pm_config(&site)!=0) abort();
+        const char c = char(Serial.read());
+        if (c == '\r') continue;
+        if (c == '\n') {
+            command[commandSize] = 0;
+            commandLine(command);
+            commandSize = 0;
+        } else if (commandSize < sizeof(command)-1) {
+            command[commandSize++] = c;
+        } else {
+            commandSize = 0;
+        }
+    }
+#ifdef HRS_HIL
+    if (hilStreamRemaining && hilExpected && millis()-hilBegin > 400) {
+        hilExpected = pendingSize = hilHeaderSize = 0;
+        note("HIL_NAK");
+    } else if (hilExpected && millis()-hilBegin > 1500) {
+        char result[78];
+        snprintf(result, sizeof(result), "HIL_ERROR receive timeout (%u/%u)",
+                 unsigned(pendingSize), unsigned(hilExpected));
+        hilExpected = pendingSize = 0;
+        note(result);
+    }
 #endif
-#endif
- bool c=initUart(UART_NUM_1,115200,10,9,&q1),d=initUart(UART_NUM_2,921600,UART_PIN_NO_CHANGE,18,&q2);
-#ifdef HRS_HYBRID
- note(c&&d?"HRS_HYBRID_READY HB1 RAW1":"UART_INIT_FAILED");
-#elif defined(HRS_SERVER_EMPTY)
- note(c&&d?"HRS_PM_SERVER_EMPTY_PREVIEW_1":"UART_INIT_FAILED");
-#else
- note(c&&d?"PATIENT_PRODUCT_READY v0.4.0-rc.5 RAW1 BED_FALL":"UART_INIT_FAILED");
-#endif
- if(!c||!d)while(true)delay(1000);
- resetRadar(false);
-#ifdef HRS_HYBRID
- if(xTaskCreatePinnedToCore(rawTransmitter,"hrs-raw-tx",3072,nullptr,2,nullptr,0)!=pdPASS) abort();
-#endif
-}
-void loop(){
- while(Serial.available()){
-  char c=Serial.read();if(c=='\r')continue;
-  if(c=='\n'){commandLine[commandLength]=0;
- #ifdef HRS_REPLAY_ONLY
- replayCommand(commandLine);
- #else
- handleCommand(commandLine);
- #endif
- commandLength=0;}
-  else if(commandLength<sizeof(commandLine)-1)commandLine[commandLength++]=c;
-  else{commandLength=0;note("COMMAND_TOO_LONG");}
- }
- #ifndef HRS_REPLAY_ONLY
- pump(UART_NUM_1,1,q1);pump(UART_NUM_2,2,q2);automaticConfiguration();
- #endif
- #ifndef HRS_HYBRID
- pumpRaw();
- #endif
- delay(1);
+    if (uartReady) {
+        pumpCli();
+        pumpData();
+        autoConfig();
+    }
+    drainResults();
+    delay(1);
 }

@@ -1,5 +1,6 @@
 """Build and run the standalone C++ GUI-equivalent processor on saved raw HRS frames."""
 import argparse
+import configparser
 import csv
 import hashlib
 import io
@@ -11,12 +12,48 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
+import zlib
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 SRC = ROOT / "firmware" / "gui_parity"
 DEFAULT_EXE = ROOT / "build" / ("hrs-gui-parity.exe" if os.name == "nt" else "hrs-gui-parity")
 RATES = ("heart_mean_bpm", "respiration_mean_per_min")
+
+
+class ProfileSlot(NamedTuple):
+    offset: int
+    size: int
+
+
+def profile_slot(table=None):
+    """Return the COM3 SPIFFS calibration slot from its actual partition CSV."""
+    if table is None:
+        project = ROOT / "firmware"
+        config = configparser.ConfigParser(interpolation=None)
+        with (project / "platformio.ini").open(encoding="utf-8-sig") as stream:
+            config.read_file(stream)
+        table = project / config["env:hrs_com3"]["board_build.partitions"]
+    with Path(table).open(encoding="utf-8-sig", newline="") as stream:
+        rows = csv.reader(line for line in stream if line.strip() and not line.lstrip().startswith("#"))
+        slots = [list(map(str.strip, row)) for row in rows if row and row[0].strip() == "spiffs"]
+    if len(slots) != 1 or len(slots[0]) < 5 or slots[0][1:3] != ["data", "spiffs"]:
+        raise ValueError(f"{table} must contain one 'spiffs,data,spiffs' partition")
+
+    def quantity(value):
+        suffix = value[-1:].upper()
+        scale = {"K": 1024, "M": 1024 * 1024}.get(suffix, 1)
+        digits = value[:-1] if scale != 1 else value
+        return scale * int(digits, 10 if digits.isdecimal() else 0)
+
+    try:
+        slot = ProfileSlot(*map(quantity, slots[0][3:5]))
+    except ValueError as error:
+        raise ValueError(f"{table} must specify a numeric SPIFFS offset and size") from error
+    if any(value <= 0 or value % 4096 for value in slot):
+        raise ValueError(f"{table} must specify a sector-aligned SPIFFS offset and size")
+    return slot
 
 
 def build(exe):
@@ -63,7 +100,7 @@ def build_esp_library():
     print(output)
 
 
-def prepare(record, path):
+def prepare(record, path, *, partition=False, partition_table=None):
     """Export only installation constants from the saved empty-room background."""
     import numpy as np
     source = ROOT / "reference_gui"
@@ -89,12 +126,12 @@ def prepare(record, path):
     buf = io.BytesIO()
     def array(values, dtype):
         buf.write(np.asarray(values, dtype=dtype).tobytes(order="C"))
-    def vector(values):
+    def vector(values, dtype):
         buf.write(struct.pack("<I", len(values)))
-        array(values, "<i4")
+        array(values, dtype)
     # Reproduce the Windows monitor mode on all host platforms.
     ceiling = bool(np.isclose(engine.pose["pitch"], -90.))
-    buf.write(struct.pack("<4sIII", b"HGP1", grid.shape[1], ceiling, 1))
+    buf.write(struct.pack("<4sIII", b"HGP2", grid.shape[1], ceiling, 1))
     array([getattr(engine.zone, k) for k in ("left","right","front","back","margin","height")], "<f8")
     array([engine.pose[k] for k in ("x","y","z")], "<f8")
     array(rotation(engine.pose), "<f8")
@@ -103,11 +140,38 @@ def prepare(record, path):
     array(grid.steering, "<c8")
     array(engine.reflection.baseline, "<f4")
     array(np.median(engine.reflection.baseline), "<f4")
-    vector(engine.floor_bins); vector(engine.bed_support.bed_cells); vector(engine.bed_support.raised_cells)
-    array(engine.bed_support.raised_xyz, "<f8")
+    vector(np.sort(engine.floor_bins), "<u2")
+    raised = engine.bed_support.raised_cells
+    if len(raised) > (512 if ceiling else grid.shape[0]*grid.shape[1]):
+        raise ValueError("raised bed grid exceeds the target profile capacity")
+    vector(raised, "<u2")
+    # Installation geometry only. Serialize the GUI's neighboring cells as CSR,
+    # avoiding a second set of XYZ positions and mutable adjacency lists in RAM.
+    xyz = engine.bed_support.raised_xyz
+    neighbor_offsets, neighbors = [0], []
+    for point in xyz:
+        delta = xyz - point
+        squared = delta[:, 0]**2 + delta[:, 1]**2 + delta[:, 2]**2
+        neighbors.extend(np.flatnonzero(squared <= .25*.25))
+        neighbor_offsets.append(len(neighbors))
+    array(neighbor_offsets, "<u4")
+    vector(neighbors, "<u2")
     cells = engine.mask.motion_cells if engine.mask.motion_cells is not None else engine.mask.cells
-    vector(sorted(cells))
-    path.write_bytes(buf.getvalue())
+    vector(sorted(cells), "<i4")
+    body = buf.getvalue()
+    if partition:
+        import re
+        header = (ROOT/"firmware/src/sensor_profile.h").read_text(encoding="utf-8")
+        match = re.search(r'SENSOR_PROFILE_SHA256\s+"([0-9a-f]{64})"', header)
+        if not ceiling or not match or meta["profile_sha256"] != match[1]:
+            raise ValueError("COM3 requires a ceiling calibration for the frozen radar profile")
+        body = struct.pack("<4sII", b"HRP2", len(body), zlib.crc32(body)) + bytes.fromhex(match[1]) + body
+        if len(body) % 4:
+            body += b"\xff" * (4 - len(body) % 4)
+        capacity = profile_slot(partition_table).size
+        if len(body) > capacity:
+            raise ValueError(f"HRP2 blob is {len(body)} bytes, exceeding the {capacity}-byte SPIFFS slot")
+    path.write_bytes(body)
 
 
 def compare(folder, exe, profile, rows, expected_count=None):
@@ -176,7 +240,10 @@ def main():
     holdout = commands.add_parser("verify-record")
     holdout.add_argument("record", type=Path, nargs="+")
     profile = commands.add_parser("profile")
-    profile.add_argument("record",type=Path); profile.add_argument("output",type=Path)
+    profile.add_argument("record", type=Path)
+    profile.add_argument("output", type=Path)
+    profile.add_argument("--partition", action="store_true",
+                         help="write the CRC-checked COM3 HRP2 data-slot image (offline)")
     run = commands.add_parser("run")
     run.add_argument("record",type=Path)
     args = parser.parse_args()
@@ -189,7 +256,7 @@ def main():
         return 0
     if args.action == "profile":
         if args.output.exists(): parser.error("select a new output file")
-        prepare(args.record, args.output)
+        prepare(args.record, args.output, partition=args.partition)
         return 0
     if args.action in ("verify","verify-record"):
         build(exe)

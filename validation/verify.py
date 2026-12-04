@@ -2,7 +2,6 @@
 import argparse
 import csv
 import hashlib
-import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,6 @@ import subprocess
 import tempfile
 
 BASE = Path(__file__).resolve().parent
-SOURCE = BASE.parent / "firmware" / "src"
 MAGIC = bytes.fromhex("0201040306050807")
 CALIBRATION = {"ceiling_forward": "empty_forward", "ceiling_centered": "empty_centered"}
 STATES = {"unknown": -1, "empty": 0, "present": 1}
@@ -71,25 +69,10 @@ def compiler_path():
     return Path(path).resolve()
 
 
-def build(compiler, env, exe, zone):
-    native = BASE / "native"
-    cmd = [str(compiler), "-O2", "-DHRS_SERVER_EMPTY", "-DHRS_COMPACT_FLOOR_WEIGHTS",
-           f"-DHRS_SITE_FRONT={zone['front']}", f"-DHRS_SITE_BACK={zone['back']}",
-           "-I", str(native), "-I", str(SOURCE), str(native / "replay.cpp"), str(SOURCE / "bed_fall.cpp"),
-           "-x", "c", str(SOURCE / "patient_core.c"), str(SOURCE / "empty_power_fall.c"),
-           "-o", str(exe)]
-    subprocess.run(cmd, env=env, check=True)
-
-
-def run_case(exe, env, calibration, frames):
-    packed = bytearray()
-    for stage, collection in enumerate((calibration, frames)):
-        for frame, count, iq, points in collection:
-            packed.extend(struct.pack("<III", stage, frame, count))
-            packed.extend(iq)
-            packed.extend(points)
-    result = subprocess.run([str(exe)], input=packed, stdout=subprocess.PIPE, env=env, check=True)
-    return result.stdout.decode("ascii").splitlines()
+def run_case(exe, profile, folder):
+    result = subprocess.run([str(exe), str(profile), str(folder / "uart.bin"), "--wire"],
+                            stdout=subprocess.PIPE, text=True, check=True)
+    return result.stdout.splitlines()
 
 
 def summarize(rows, outputs):
@@ -129,11 +112,12 @@ def main():
     print("Verified", sum(case["frames"] for case in cases), "frames in", len(data), "cases", flush=True)
     if args.samples_only:
         return 0
-    compiler = compiler_path()
-    env = dict(os.environ, PATH=str(compiler.parent) + os.pathsep + os.environ["PATH"])
+    from gui_parity import build, prepare
     reports = {}
     with tempfile.TemporaryDirectory() as temp:
-        binaries = {}
+        exe = Path(temp) / ("hrs-replay.exe" if os.name == "nt" else "hrs-replay")
+        build(exe)
+        profiles = {}
         for case in cases:
             name, site = case["id"], case["site"]
             rows, frames, meta = data[name]
@@ -144,11 +128,10 @@ def main():
             _, empty, empty_meta = data[calibration_id]
             if any(meta[k] != empty_meta[k] for k in ("radar_pose", "bed_zone", "profile_sha256")):
                 raise ValueError(f"{name}: calibration geometry or radar profile differs")
-            if site not in binaries:
-                exe = Path(temp) / (site + (".exe" if os.name == "nt" else ""))
-                build(compiler, env, exe, meta["bed_zone"])
-                binaries[site] = exe
-            reports[name] = summarize(rows, run_case(binaries[site], env, empty, frames))
+            if site not in profiles:
+                profiles[site] = Path(temp) / (site + ".hgp2")
+                prepare(sample_root / calibration_id, profiles[site], partition=True)
+            reports[name] = summarize(rows, run_case(exe, profiles[site], sample_root / name))
             print(name, json.dumps(reports[name], separators=(",", ":")), flush=True)
     if args.check_preview:
         baseline = json.loads((BASE / "preview_baseline.json").read_text(encoding="utf-8"))

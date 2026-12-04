@@ -30,4 +30,5 @@ static const char *SENSOR_PROFILE[]={"sensorStop",
 "calibData 0 0 0",
 "sensorStart"};
 #define SENSOR_PROFILE_COUNT (sizeof(SENSOR_PROFILE)/sizeof(SENSOR_PROFILE[0]))
-#define SENSOR_PROFILE_SHA256 "f5cd1838cb90d78c766aec13f524d0f1681164d8202321f91b7adf8c0d39be80"
+// SHA-256 of the frozen GUI profile_bed_grouped.cfg, including comments and blank lines.
+#define SENSOR_PROFILE_SHA256 "7d4c01ead2b7243d398322d26be3dd9c6b938735ae392adfcedaef0c2b62bbde"

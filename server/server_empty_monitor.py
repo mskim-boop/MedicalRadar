@@ -1,33 +1,31 @@
-"""Read four onboard outputs as JSONL. Send 'empty <request-id>' on stdin to learn."""
+"""Read HRS_GUI2 onboard measurements as JSONL. Type 'status' to query the device."""
 import argparse
 import json
 import queue
 import re
 import sys
 import threading
-import zlib
+import time
 
 from serial.tools.list_ports import comports
 
 from hrs_link import Link, command
+from radar_wire import FrameMerger, decode
+
+
+STATUS_PATTERN = re.compile(r"^HRS_GUI2[ \t]+state=([A-Z][A-Z0-9_]*)(?=[ \t]|$)")
+WATCHDOG_SECONDS = 5.0
+
+
+class ProfileNotReady(RuntimeError):
+    """The current firmware status prevents streaming."""
 
 
 def measurement(line):
-    body, checksum = line.strip().rsplit(b"*", 1)
-    if len(checksum) != 8 or int(checksum, 16) != zlib.crc32(body):
-        raise ValueError("CRC mismatch")
-    prefix, frame, heart, respiration, presence, fall = body.split(b",")
-    if prefix != b"BM1" or not 0 <= int(frame) < 2**32:
-        raise ValueError("Unexpected measurement format")
-    hr, rr, presence, fall = map(int, (heart, respiration, presence, fall))
-    if presence not in (-1, 0, 1) or fall not in (-1, 0, 1):
-        raise ValueError("Invalid state")
-    if (hr != -1 and not 300 <= hr <= 2200) or (rr != -1 and not 10 <= rr <= 600):
-        raise ValueError("Invalid vital sign")
-    return {"heart_bpm": hr/10 if hr > 0 else None,
-            "respiration_per_min": rr/10 if rr > 0 else None,
-            "presence": None if presence < 0 else bool(presence),
-            "fall": None if fall < 0 else bool(fall)}
+    kind, row = decode(line)
+    if kind != b"BM1":
+        raise ValueError("Expected a legacy BM1 measurement")
+    return row
 
 
 def find_port(device):
@@ -38,14 +36,89 @@ def find_port(device):
     return ports[0]
 
 
-def issue(link, line):
-    if line == "status":
-        cmd = "emptyStatus"
-    elif re.fullmatch(r"empty [0-9a-f]{32}", line):
-        cmd = "emptyStart " + line.split()[1]
-    else:
-        raise ValueError("Use status or empty followed by a 32-character lowercase hex request ID")
-    return command(link, cmd).decode("ascii", errors="replace").strip()
+class Monitor:
+    def __init__(self, link, stdout, stderr, *, clock=time.monotonic, scene_events=False):
+        self.link = link
+        self.stdout = stdout
+        self.stderr = stderr
+        self.clock = clock
+        self.last_scene = None
+        self.warned = False
+        self.scene_events = scene_events
+        self.merger = FrameMerger()
+
+    def log(self, message):
+        print(message, file=self.stderr, flush=True)
+
+    def forward_notes(self):
+        while self.link.notes:
+            payload = self.link.notes.popleft()
+            for line in payload.decode("ascii", errors="replace").splitlines():
+                if line:
+                    self.log(f"Firmware note {line}")
+
+    def check_status(self):
+        try:
+            status = command(self.link, "profileStatus").decode("ascii", errors="replace").strip()
+        finally:
+            self.forward_notes()
+        self.log(status)
+        match = STATUS_PATTERN.match(status.splitlines()[0]) if status else None
+        if not match:
+            raise ProfileNotReady("Cannot stream without an HRS_GUI2 profile status")
+        state = match[1]
+        if state != "READY":
+            raise ProfileNotReady(f"Cannot stream in HRS_GUI2 state={state}. "
+                                  "Provision the site HRP2 calibration offline with server/provision_profile.py.")
+
+    def start(self):
+        self.check_status()
+        self.last_scene = self.clock()
+
+    def output(self, row):
+        if row.get("vitals_status") == "missing":
+            self.log(f"Missing BV2 measurement for capture frame {row['frame']}")
+        print(json.dumps(row, allow_nan=False), file=self.stdout, flush=True)
+
+    def poll(self):
+        self.link.pump(.05)
+        self.forward_notes()
+        self.link.cli.clear()
+        while b"\n" in self.link.data:
+            line, _, rest = self.link.data.partition(b"\n")
+            self.link.data = bytearray(rest)
+            try:
+                kind, row = decode(line)
+            except ValueError as error:
+                self.log(f"Invalid measurement ({error})")
+                continue
+            now = self.clock()
+            if kind in (b"BP2", b"BM1"):
+                self.last_scene = now
+                self.warned = False
+                if self.scene_events:
+                    self.log("SCENE_JSON " + json.dumps(row, allow_nan=False))
+            if kind == b"BM1":
+                self.output(row)
+            else:
+                for complete in self.merger.accept(kind, row, now):
+                    self.output(complete)
+        for complete in self.merger.flush(self.clock()):
+            self.output(complete)
+        if len(self.link.data) > 256:
+            self.link.data.clear()
+        if not self.warned and self.clock() - self.last_scene > WATCHDOG_SECONDS:
+            self.log("No valid BM1 or BP2 measurement for more than 5 seconds while connected")
+            self.warned = True
+
+    def handle_command(self, line):
+        if line == "status":
+            self.check_status()
+        elif line.split(maxsplit=1)[:1] == ["empty"]:
+            self.log("Empty-room calibration is provisioned offline as HRP2. "
+                     "Use server/provision_profile.py. No command was sent to the device.")
+        elif line:
+            self.log("Use status to query this firmware.")
 
 
 def read_commands(pending):
@@ -53,44 +126,46 @@ def read_commands(pending):
         pending.put(line.strip())
 
 
-def monitor(device):
-    link = Link(find_port(device), exclusive=True)
+def monitor(port, *, scene_events=False):
+    link = Link(port, exclusive=True)
     try:
-        status = issue(link, "status")
-        if "SERVER_EMPTY_1 state=" not in status:
-            raise RuntimeError("This device does not report the commanded-baseline firmware")
-        print(status, file=sys.stderr, flush=True)
+        session = Monitor(link, sys.stdout, sys.stderr, scene_events=scene_events)
+        session.start()
         pending = queue.Queue(maxsize=4)
         threading.Thread(target=read_commands, args=(pending,), daemon=True).start()
         while True:
-            link.pump(.05)
-            # The Link buffers transport diagnostics separately from measurements.
-            link.status.clear()
-            link.cli.clear()
-            while b"\n" in link.data:
-                line, _, rest = link.data.partition(b"\n")
-                link.data = bytearray(rest)
-                try:
-                    row = measurement(line)
-                except (ValueError, UnicodeError) as error:
-                    print(f"Invalid measurement: {error}", file=sys.stderr, flush=True)
-                    continue
-                print(json.dumps(row, allow_nan=False), flush=True)
-            if len(link.data) > 256:
-                link.data.clear()
+            session.poll()
             try:
                 line = pending.get_nowait()
             except queue.Empty:
                 continue
             try:
-                print(issue(link, line), file=sys.stderr, flush=True)
+                session.handle_command(line)
+            except ProfileNotReady:
+                raise
             except (RuntimeError, TimeoutError, ValueError) as error:
-                print(error, file=sys.stderr, flush=True)
+                session.log(error)
     finally:
         link.close()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--device", required=True, help="HRS USB serial number")
-    monitor(parser.parse_args().device)
+    connection = parser.add_mutually_exclusive_group(required=True)
+    connection.add_argument("--port", help="Serial port, for example COM3")
+    connection.add_argument("--device", help="HRS USB serial number")
+    args_group = parser.add_argument_group("dashboard feed")
+    args_group.add_argument("--scene-events", action="store_true", help="put immediate scene events on stderr")
+    args = parser.parse_args(argv)
+    try:
+        monitor(args.port if args.port else find_port(args.device), scene_events=args.scene_events)
+    except KeyboardInterrupt:
+        return 0
+    except (RuntimeError, OSError) as error:
+        print(f"HRS monitor stopped. {error}", file=sys.stderr, flush=True)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
