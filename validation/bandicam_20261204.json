@@ -1,0 +1,121 @@
+{
+  "bundle": "bandicam_20261204",
+  "labelled_by": "user_supplied_video_order",
+  "nominal_hz": 10,
+  "source_capture": "20261204153047_179360",
+  "source_gui_version": "v0.1.36",
+  "source_raw_sha256": "c008533860edb4423e9762f2f6f058b43f4370719538a492bf1fc7c6f1d21f95",
+  "source_raw_bytes": 29481832,
+  "source_frames": 4658,
+  "radar_pose": {
+    "x": 0.0,
+    "y": 0.0,
+    "z": 2.9,
+    "yaw": 0.0,
+    "pitch": -90.0,
+    "roll": 0.0
+  },
+  "bed_zone": {
+    "left": -0.4,
+    "right": 0.4,
+    "front": -1.0,
+    "back": 1.0,
+    "margin": 0.8,
+    "height": 0.3
+  },
+  "replay_record": "record/20261204153047_179360",
+  "alignment": "Video filename start in KST plus MP4 movie duration; radar received_utc, start-inclusive end-exclusive.",
+  "cases": [
+    {
+      "id": "01_empty",
+      "label": "empty",
+      "video_original_name": "bandicam 2026-12-04 15-33-02-228.mp4",
+      "video_duration_ms": 21504,
+      "video_start_kst": "2026-12-04T15:33:02.228000+09:00",
+      "video_end_kst_exclusive": "2026-12-04T15:33:23.732000+09:00",
+      "record_row_start": 1325,
+      "frames": 215,
+      "frame_first": 1327,
+      "frame_last": 1541,
+      "missing_frame_ids": 0,
+      "first_frame_kst": "2026-12-04T15:33:02.244000+09:00",
+      "last_frame_kst": "2026-12-04T15:33:23.645000+09:00",
+      "original_gui_presence_counts": {
+        "빈 방": 215
+      },
+      "original_gui_alerts": []
+    },
+    {
+      "id": "02_occupied",
+      "label": "occupied",
+      "video_original_name": "bandicam 2026-12-04 15-33-54-010.mp4",
+      "video_duration_ms": 116779,
+      "video_start_kst": "2026-12-04T15:33:54.010000+09:00",
+      "video_end_kst_exclusive": "2026-12-04T15:35:50.789000+09:00",
+      "record_row_start": 1843,
+      "frames": 1168,
+      "frame_first": 1845,
+      "frame_last": 3012,
+      "missing_frame_ids": 0,
+      "first_frame_kst": "2026-12-04T15:33:54.046000+09:00",
+      "last_frame_kst": "2026-12-04T15:35:50.753000+09:00",
+      "original_gui_presence_counts": {
+        "사람 있음": 1168
+      },
+      "original_gui_alerts": []
+    },
+    {
+      "id": "03_fall",
+      "label": "fall",
+      "video_original_name": "bandicam 2026-12-04 15-35-58-921.mp4",
+      "video_duration_ms": 20633,
+      "video_start_kst": "2026-12-04T15:35:58.921000+09:00",
+      "video_end_kst_exclusive": "2026-12-04T15:36:19.554000+09:00",
+      "record_row_start": 3092,
+      "frames": 206,
+      "frame_first": 3094,
+      "frame_last": 3299,
+      "missing_frame_ids": 0,
+      "first_frame_kst": "2026-12-04T15:35:58.954000+09:00",
+      "last_frame_kst": "2026-12-04T15:36:19.455000+09:00",
+      "original_gui_presence_counts": {
+        "사람 있음": 117,
+        "빈 방": 89
+      },
+      "original_gui_alerts": [
+        {
+          "frame": 3266,
+          "received_kst": "2026-12-04T15:36:16.152000+09:00",
+          "video_s": 17.231,
+          "capture_elapsed_s": 328.96433859993704,
+          "confirmation": "raw_floor_motion",
+          "low_hold_s": 5.0
+        }
+      ]
+    }
+  ],
+  "files": {
+    "01_empty/features.csv": "20615f49284a65e0821286ce12f5f83121f1a8e693062a8a0809d4a065e82c9f",
+    "01_empty/frame_times.csv": "e497e8f5a559640b8a940accbd5ae5a6ae1aa8ac2c891f339b5358da0622f588",
+    "01_empty/uart.bin": "49e0ecb58ca4130667cae1d214e32779cf30711219a050e652306e7225ca8b36",
+    "01_empty/video.mp4": "cdcdd8f6988deba5f1c56b3592995812da5900767ee320c1e0ea50594e0cbe44",
+    "02_occupied/features.csv": "1632aaa7e1d88b0013e605627cb98a77f0150f32ecca3262350f62e02444abb7",
+    "02_occupied/frame_times.csv": "94a0836f622f773bcc5bf0d0344b4285aad8250ab3147de5583697bdd25074aa",
+    "02_occupied/uart.bin": "76d8a22a1edfd2c9ffd9ffb4217ffda9b67303824597e34bd397a3fd6f3ee767",
+    "02_occupied/video.mp4": "fb4eb52441d5fb9a3a6b8ed9f9da42eae624aa0e7829f539952ae5a86ebc4c99",
+    "03_fall/features.csv": "e35f86386171c3366ce3cc1469e4d0320d972517a1f1f6f5d20048271dbed4fc",
+    "03_fall/frame_times.csv": "49dcb7b186c9678d839792879832600e7243d4ec75c0610f8792c029536f22dd",
+    "03_fall/uart.bin": "75268e541a8df9bc8e76ea6d84d0dd4fa870950dbd142b22d3af1329a7a197f3",
+    "03_fall/video.mp4": "bc95d776b1cfb554e0f246398c8369ddcd24a42822f3a5743d3d80b46c7cb5f7",
+    "record/20261204153047_179360/background_initial/fall_background.json": "54dc9fd126afa18dc405cd4a6e9e5d96ac972a4c7af462580219247b671c3e7f",
+    "record/20261204153047_179360/background_initial/occupancy_calibration.npz": "797f617de6e6bd6b234f370b90792bdc906e033b870917fb24d03bfe3a094130",
+    "record/20261204153047_179360/background_initial/point_height_baseline.json": "abd84ee66491022c8d6f40e130136ccb9000e221c56d5054230a04a7d3bae430",
+    "record/20261204153047_179360/background_initial/reflection_background.npz": "96755a44af5eac9e49a93129a8a5f6c27a524da3e03e1afef7c7cf97d2974226",
+    "record/20261204153047_179360/fall_events.jsonl": "b6db42fd381b3e11c8dd372dc38f9183c4d0ecbd011b4ffb5e8ba111580a9c5e",
+    "record/20261204153047_179360/features.csv": "ca8048f50f4f346df070653432724bdc3d4c8625b1c684b114239aa3447eb8ba",
+    "record/20261204153047_179360/frame_times.csv": "2383e4949b1b426723336129976b1a6f09ab00f4945f85309247c0735288a3ef",
+    "record/20261204153047_179360/metadata.json": "2b7dfe14e1e01eb214998b10d6c07c84c3e8ea5158c449f07ecd08e9fc7abe43",
+    "record/20261204153047_179360/source_capture_result.json": "92d617ff73f0167f2e09cf2f11d4d055e51408811f9d0e8e60d73c9b78b3ab9f",
+    "record/20261204153047_179360/uart.bin": "986e6dc9fd24d99ebb6dda38d7a72b30a58efe0fe78b6b29f03e861460a52494"
+  }
+}

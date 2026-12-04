@@ -20,6 +20,27 @@ python -B validation/verify_gui_parity_gaps.py
 
 Strict replay is zero mismatches in all four fields on all 2,780 ceiling frames. `python -B validation/gui_parity.py verify` additionally checks the unrounded rates and the wall sample. The historic preview baseline should be reproduced from `fw/medicalradar-com3-preview-1`, not this worktree.
 
+## User-labelled Bandicam cases · 2026-12-04
+
+Local data is in [validation/samples/bandicam_20261204](validation/samples/bandicam_20261204). Each numbered case has the original clip as `video.mp4`, aligned TI packets as `uart.bin`, and their capture timestamps and saved GUI features. The [manifest](validation/bandicam_20261204.json) defines the video intervals, frame IDs, user labels and SHA-256 hashes.
+
+| Case | Video start (KST) | I/Q frames | Saved GUI alerts |
+| --- | --- | ---: | ---: |
+| `01_empty` | 15:33:02.228 | 215 | 0 |
+| `02_occupied` | 15:33:54.010 | 1,168 | 0 |
+| `03_fall` | 15:35:58.921 | 206 | 1 |
+
+The fall is a user label for the video scenario. The saved GUI alert was at 15:36:16.152 KST, 17.231 s into the clip, on frame 3266. An earlier GUI alert on frame 561 is outside the labelled intervals. The ceiling installation is 2.9 m high, with a vertical downward view and a 0.3 m bed.
+
+```powershell
+python -B validation/verify_bandicam.py
+python -B validation/verify_bandicam.py --compare-cpp
+```
+
+The first command checks file hashes, TI I/Q and frame alignment. The second builds the host C++ replay and uses the saved empty-room baseline and full continuous recording to preserve state before each clip. All four outputs agreed with the saved Windows GUI values on all 1,589 labelled frames. The full 4,658-frame replay exited 1 after one waveform-history overrun, with 40 respiration mismatches after the last video window. Use the [change report](reports/CHG-0006.md) for the full-session limitation.
+
+For GUI playback, open `validation/samples/bandicam_20261204/record/20261204153047_179360` and seek to the case's start time. The `record` directory retains the continuous frame history and `background_initial`. Raw recordings and videos are stored locally under the ignored samples directory.
+
 ## Site provisioning and hardware checks
 
 Set `$record` to the directory of a completed GUI empty-room recording for the site. Install the dependencies with `python -m pip install -r server/requirements.txt -r validation/requirements-gui.txt`. The first command below only builds the local profile and prints the esptool command. Close other programs using COM3 before the actual profile write or monitor.

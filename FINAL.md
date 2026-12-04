@@ -2,7 +2,7 @@
 
 2026-12-04 · **medicalradar-com3-refactor-3** · Full paced COM3 comparison passed with independent scene latency
 
-- [Build configuration](firmware/platformio.ini), [ESP32 entry point](firmware/src/main.cpp), and [shared measurement core](firmware/gui_parity). Source is in the working tree based on `1caddd8`, with no new commit, tag or push.
+- [Build configuration](firmware/platformio.ini), [ESP32 entry point](firmware/src/main.cpp), and [shared measurement core](firmware/gui_parity). The verified firmware source is recorded in commit `fa65a47`.
 - [Normal COM3 firmware.bin](releases/medicalradar-com3-refactor-3/firmware.bin) and [SHA256SUMS](releases/medicalradar-com3-refactor-3/SHA256SUMS). The image is 499,680 B, leaving 1,466,400 B in its app partition. SHA-256 is `75e88beb2a4214ac70761d82527c0fd41198857b9d534e1fc04bee2b104541b0`.
 - Build with `python -m platformio run --project-dir firmware`. PlatformIO reports 499,313 / 1,966,080 B Flash (25.4%) and 120,460 / 327,680 B static DRAM (36.8%). The default environment builds the normal app, not the HIL app.
 - Strict offline and paced COM3 tests have zero GUI mismatches for all four outputs across 2,780 ceiling frames. No drops, gaps or overruns on COM3. On the 1,800 lying frames, immediate presence/fall peaked at 34.822 ms and delayed vitals peaked at 955.678 ms (p99 830.706 ms). The minimum stack and internal heap were 5,052 and 13,132 B. See the [evidence report](reports/CHG-0003.md).
@@ -21,3 +21,7 @@ python -B server/dashboard.py --port COM3
 ```
 
 The monitor streams one joined JSONL row per frame only if HRS_GUI2 reports `READY`. `BP2` provides immediate scene state, and `BV2` provides delayed heart/respiration under the same frame ID. The dashboard uses BP2 for the live presence and fall tiles. Diagnostics remain on stderr.
+
+## User-labelled Bandicam validation
+
+The [2026-12-04 handoff section](AGENT_HANDOFF.md#user-labelled-bandicam-cases--2026-12-04) links the three locally captured cases and their replay commands. The dataset is verified across 1,589 labelled frames. The full 4,658-frame replay has a known waveform-history overrun and 40 respiration differences after the labelled clips. [Validation report](reports/CHG-0006.md)
