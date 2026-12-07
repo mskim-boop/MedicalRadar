@@ -1,0 +1,382 @@
+"""MedicalRadar hub: many HRS modules over Wi-Fi, one PC.
+
+Every module runs the Wi-Fi bridge app (firmware/wifi) and connects with
+TLS-PSK. The hub identifies each connection by its serial (C:serialStatus),
+starts one GUI-parity engine per serial with that room's HRP2, and produces
+the 1 Hz summary per module.
+
+  python -B server/hub.py --bind 192.168.0.4 --key-file KEY --profiles DIR [--default-profile HRP2]
+
+Profiles: DIR/<serial>.hrp2 (the HRP2 installed on that module), else
+--default-profile. A legacy single-module R8BR feed (USB wire 7) stays on
+socket://127.0.0.1:55012 for the existing monitor, dashboard and hr_compare;
+--legacy-serial picks the module (default: the first one connected).
+"""
+import argparse
+import hashlib
+import queue
+import socket
+import ssl
+import struct
+import subprocess
+import sys
+import threading
+import time
+import zlib
+from datetime import datetime
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parent))
+from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, LOCAL_PORT,  # noqa: E402
+                          VITALS_HOLD, crc_line, key_bytes, read_record, record)
+
+FRAME_TIMEOUT = 2.0      # radar runs at 10 frames/s
+HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
+PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}
+CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "departure", 5: "manual"}
+
+
+def hrp2_sha(path):
+    data = Path(path).read_bytes()
+    n = (44 + struct.unpack_from("<I", data, 4)[0] + 3) & ~3
+    return hashlib.sha256(data[:n]).hexdigest()
+
+
+class Device:
+    """One module: its engine, live state and (when connected) TLS session."""
+
+    def __init__(self, hub, serial, profile):
+        self.hub, self.serial, self.profile = hub, serial, Path(profile)
+        self.profile_sha = hrp2_sha(profile)
+        self.engine_lock = threading.Lock()
+        self.send_lock = threading.Lock()
+        self.tls = None
+        self.address = None
+        self.mac = None
+        self.frames = self.gaps = self.crc_errors = self.bad = self.sessions = 0
+        self.presence = -1
+        self.fall_code = 0
+        self.heart = self.breath = None
+        self.heart_at = self.breath_at = self.last_frame_at = 0.0
+        self.ack_waiters = []
+        self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
+        if not ready.startswith("READY,"):
+            raise RuntimeError(f"{serial} engine failed: {ready}")
+        threading.Thread(target=self.engine_reader, daemon=True, name=f"engine-{serial}").start()
+
+    # ---- engine ----
+    def engine_send(self, kind, payload=b""):
+        with self.engine_lock:
+            self.engine.stdin.write(kind + struct.pack("<I", len(payload)) + payload)
+            self.engine.stdin.flush()
+
+    def restore_fall(self, code):
+        self.fall_code = code if 0 <= code <= 5 else FALL_LATCHED
+        self.engine_send(b"R", bytes([self.fall_code]))
+
+    def engine_reader(self):
+        for raw in self.engine.stdout:
+            line = raw.decode("ascii", errors="replace").strip()
+            kind, _, rest = line.partition(",")
+            if kind == "BP2":
+                self.presence = int(rest.split(",")[1])
+                self.hub.legacy_line(self, line)
+            elif kind == "BV2":
+                fields, now = rest.split(","), time.monotonic()
+                if int(fields[1]) > 0:
+                    self.heart, self.heart_at = int(fields[1]), now
+                if int(fields[2]) > 0:
+                    self.breath, self.breath_at = int(fields[2]), now
+                self.hub.legacy_line(self, line)
+            elif kind == "FC":
+                self.fall_changed(int(rest))
+            elif kind == "ACK":
+                for waiter in self.ack_waiters:
+                    waiter.put(rest)
+                self.ack_waiters.clear()
+            elif kind == "ERR":
+                self.bad += 1
+
+    def fall_changed(self, code):
+        if code == self.fall_code:
+            return
+        old, self.fall_code = self.fall_code, code
+        if code == FALL_LATCHED:
+            self.hub.event(self, "fall_suspected", "")
+        elif old == FALL_LATCHED:
+            self.hub.event(self, "fall_cleared", CLEAR_REASON.get(code, str(code)))
+        self.command(f"C:SET_FALL {code}")  # the module NVS keeps the latch for the USB app
+
+    def fall_ack(self):
+        waiter = queue.Queue()
+        self.ack_waiters.append(waiter)
+        self.engine_send(b"A")
+        try:
+            return waiter.get(timeout=2)
+        except queue.Empty:
+            return None
+
+    # ---- live state ----
+    def online(self, now=None):
+        return self.tls is not None and (now or time.monotonic()) - self.last_frame_at <= FRAME_TIMEOUT
+
+    def summary(self, now, wall):
+        """The SUM1 row (same rules as the USB firmware), or None while no frames arrive."""
+        if now - self.last_frame_at > FRAME_TIMEOUT:
+            return None
+        empty = self.presence == 0
+        heart = self.heart / 10 if not empty and self.heart and now - self.heart_at <= VITALS_HOLD else None
+        breath = self.breath / 10 if not empty and self.breath and now - self.breath_at <= VITALS_HOLD else None
+        return {"serial": self.serial, "date": f"{wall:%Y-%m-%d}", "time": f"{wall:%H:%M:%S}",
+                "presence": PRESENCE.get(self.presence, "판정중"), "heart_bpm": heart, "respiration_per_min": breath,
+                "fall": self.fall_code == FALL_LATCHED}
+
+    def command(self, line):
+        with self.send_lock:
+            if self.tls is None:
+                return False
+            try:
+                self.tls.sendall((line + "\n").encode("ascii"))
+                return True
+            except OSError:
+                return False
+
+    def close(self):
+        self.engine.kill()
+
+
+class Hub:
+    def __init__(self, profiles, default_profile=None, legacy_serial=None, store=None):
+        self.profiles = Path(profiles) if profiles else None
+        self.default_profile = Path(default_profile) if default_profile else None
+        self.legacy_serial = legacy_serial
+        self.store = store
+        self.lock = threading.Lock()
+        self.devices = {}
+        self.clients = []
+        self.seq = 0
+        threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
+
+    # ---- devices ----
+    def profile_for(self, serial):
+        if self.profiles and (self.profiles / f"{serial}.hrp2").is_file():
+            return self.profiles / f"{serial}.hrp2"
+        return self.default_profile
+
+    def device(self, serial):
+        with self.lock:
+            dev = self.devices.get(serial)
+        if dev is None:
+            profile = self.profile_for(serial)
+            if profile is None:
+                raise RuntimeError(f"{serial}: no HRP2 profile ({self.profiles}/{serial}.hrp2)")
+            dev = Device(self, serial, profile)
+            with self.lock:
+                dev = self.devices.setdefault(serial, dev)
+        return dev
+
+    def event(self, dev, kind, detail):
+        print(f"{datetime.now():%H:%M:%S} {dev.serial} {kind} {detail}", flush=True)
+        if self.store:
+            self.store.event(dev.serial, kind, detail)
+
+    def tick_loop(self):
+        while True:
+            time.sleep(1 - time.time() % 1)
+            now, wall = time.monotonic(), datetime.now()
+            with self.lock:
+                devices = list(self.devices.values())
+            rows = [row for dev in devices if (row := dev.summary(now, wall))]
+            if self.store and rows:
+                self.store.measurements(rows)
+            legacy = self.legacy_device()
+            for row in rows:
+                if legacy is not None and row["serial"] == legacy.serial:
+                    fmt = lambda v: "-" if v is None else f"{v:.1f}"  # noqa: E731
+                    self.broadcast(2, crc_line(f"SUM1,{row['date']},{row['time']},{row['serial']},{row['presence']},"
+                                               f"{fmt(row['heart_bpm'])},{fmt(row['respiration_per_min'])},"
+                                               f"{'낙상의심' if row['fall'] else '정상'}"))
+
+    # ---- TLS side ----
+    def hello(self, tls, stream):
+        """Ask the module who it is; return (serial, fields) or raise."""
+        tls.sendall(b"C:serialStatus\n")
+        deadline = time.monotonic() + HELLO_TIMEOUT
+        while time.monotonic() < deadline:
+            rec = read_record(stream)
+            if rec is None:
+                raise EOFError("closed before serialStatus")
+            channel, _, payload = rec
+            if channel == 1 and payload.startswith(b"serialStatus"):
+                text = payload.decode("ascii", errors="replace")
+                fields = dict(p.split("=", 1) for p in text.split() if "=" in p)
+                if fields.get("serial"):
+                    return fields["serial"], fields
+        raise TimeoutError("no serialStatus")
+
+    def session(self, tls, address):
+        stream = tls.makefile("rb")
+        serial, fields = self.hello(tls, stream)
+        dev = self.device(serial)
+        with dev.send_lock:
+            if dev.tls is not None:
+                raise RuntimeError(f"{serial} is already connected from {dev.address}; check duplicate serials")
+            dev.tls, dev.address, dev.mac = tls, address, fields.get("mac")
+        dev.sessions += 1
+        if fields.get("fall", "").isdigit():
+            dev.fall_code = int(fields["fall"])
+            dev.engine_send(b"R", bytes([dev.fall_code]))
+        dev.engine_send(b"G")
+        if self.legacy_serial is None:
+            self.legacy_serial = serial
+        if self.store:
+            self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha)
+        self.event(dev, "connected", address)
+        last_seq = None
+        try:
+            while (rec := read_record(stream)) is not None:
+                channel, seq, payload = rec
+                if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
+                    dev.gaps += 1
+                    dev.engine_send(b"G")
+                last_seq = seq
+                if channel == 3:
+                    packet, crc = payload[:-4], struct.unpack("<I", payload[-4:])[0]
+                    if zlib.crc32(packet) != crc:
+                        dev.crc_errors += 1
+                        dev.engine_send(b"G")
+                        continue
+                    dev.frames += 1
+                    dev.last_frame_at = time.monotonic()
+                    dev.engine_send(b"P", packet)
+                elif self.legacy_device() is dev:
+                    self.broadcast(channel, payload)
+        finally:
+            with dev.send_lock:
+                dev.tls = None
+            dev.engine_send(b"G")
+            dev.presence, dev.heart, dev.breath = -1, None, None
+            self.event(dev, "disconnected", address)
+
+    def listen(self, bind, port, key):
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = context.maximum_version = ssl.TLSVersion.TLSv1_2
+        context.set_ciphers(CIPHER)
+        context.set_psk_server_callback(lambda identity: key if identity == IDENTITY else b"")
+        with socket.create_server((bind, port)) as server:
+            print(f"HRS hub listening {bind}:{port}", flush=True)
+            while True:
+                connection, address = server.accept()
+                threading.Thread(target=self.accept, args=(context, connection, address[0]), daemon=True).start()
+
+    def accept(self, context, connection, address):
+        connection.settimeout(FRAME_TIMEOUT + 1)
+        try:
+            tls = context.wrap_socket(connection, server_side=True)
+        except (ssl.SSLError, OSError) as error:
+            print(f"TLS rejected {address} ({type(error).__name__})", flush=True)
+            connection.close()
+            return
+        tls.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        try:
+            self.session(tls, address)
+        except (EOFError, ValueError, OSError, RuntimeError, TimeoutError) as error:
+            print(f"session {address} ended ({error})", flush=True)
+        finally:
+            tls.close()
+
+    # ---- legacy single-module R8BR feed ----
+    def legacy_device(self):
+        with self.lock:
+            return self.devices.get(self.legacy_serial) if self.legacy_serial else None
+
+    def legacy_line(self, dev, line):
+        if self.legacy_device() is dev:
+            self.broadcast(2, crc_line(line))
+
+    def broadcast(self, channel, payload):
+        with self.lock:
+            data = record(channel, payload, self.seq)
+            self.seq += 1
+            clients = list(self.clients)
+        for client in clients:
+            try:
+                client.sendall(data)
+            except OSError:
+                with self.lock:
+                    if client in self.clients:
+                        self.clients.remove(client)
+
+    def reply(self, cmd, line, ok=True):
+        self.broadcast(1, f"{cmd}\r\n{line}\n{'Done' if ok else 'Error -1'}\nmmwDemo:/>\n".encode("utf-8"))
+
+    def legacy_command(self, line):
+        dev, cmd = self.legacy_device(), line.removeprefix("C:")
+        if cmd in ("profileStatus", "emptyStatus", "patientMonitorStatus"):
+            if dev is None:
+                self.reply(cmd, "HRS_GUI2 state=WAITING radar=WAIT wire=7 transport=wifi link=OFFLINE")
+            else:
+                self.reply(cmd, f"HRS_GUI2 state=READY radar={'RUN' if dev.online() else 'WAIT'} frames={dev.frames} "
+                                f"bad={dev.bad} overflow=0 gaps={dev.gaps} crc_errors={dev.crc_errors} wire=7 "
+                                f"transport=wifi link={'TLS' if dev.tls else 'OFFLINE'} serial={dev.serial}")
+        elif cmd.startswith("SET_TIME "):
+            self.reply(cmd, "TIME_SET")
+        elif cmd == "FALL_ACK":
+            result = dev.fall_ack() if dev else None
+            self.reply(cmd, result or "NOT_READY", result is not None)
+        elif line == "PING":
+            self.broadcast(0, b"PONG")
+        elif line and (dev is None or not dev.command(line)):
+            self.reply(cmd, "HRS_OFFLINE", False)
+
+    def serve_legacy(self, port):
+        with socket.create_server(("127.0.0.1", port)) as server:
+            while True:
+                client, _ = server.accept()
+                client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                with self.lock:
+                    self.clients.append(client)
+                threading.Thread(target=self.legacy_reader, args=(client,), daemon=True).start()
+
+    def legacy_reader(self, client):
+        buffer = b""
+        try:
+            while chunk := client.recv(1024):
+                buffer += chunk
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    self.legacy_command(line.decode("ascii", errors="replace").strip())
+        except OSError:
+            pass
+        with self.lock:
+            if client in self.clients:
+                self.clients.remove(client)
+
+
+def build_parser():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--bind", required=True)
+    p.add_argument("--port", type=int, default=DEFAULT_PORT)
+    p.add_argument("--key-file", type=Path, required=True)
+    p.add_argument("--profiles", type=Path, default=Path(r"C:\Users\JCOMS_Lab2\MedicalRadar_backups\profiles"))
+    p.add_argument("--default-profile", type=Path)
+    p.add_argument("--legacy-port", type=int, default=LOCAL_PORT)
+    p.add_argument("--legacy-serial")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    hub = Hub(args.profiles, args.default_profile, args.legacy_serial)
+    threading.Thread(target=hub.serve_legacy, args=(args.legacy_port,), daemon=True).start()
+    try:
+        hub.listen(args.bind, args.port, key_bytes(args.key_file))
+    except KeyboardInterrupt:
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
