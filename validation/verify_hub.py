@@ -92,6 +92,9 @@ class Store:
     def device_seen(self, serial, *rest):
         self.seen.append(serial)
 
+    def touch(self, serials):
+        pass
+
 
 class HubTest(unittest.TestCase):
     @classmethod
@@ -153,6 +156,88 @@ class HubTest(unittest.TestCase):
         b.closed.wait(15)
         a.closed.wait(15)
         self.assertEqual(self.hub.devices["HRS-2026-0009"].sessions, 1)
+
+
+class StoreApiTest(unittest.TestCase):
+    """Real SQLite store + JSON API, two modules, assignment and history."""
+
+    @classmethod
+    def setUpClass(cls):
+        if not SAMPLES.is_dir() or not hubmod.ENGINE.is_file():
+            raise unittest.SkipTest("samples or engine missing")
+        from hub_api import Api, serve
+        from hub_store import Store as SqlStore
+        cls.key = secrets.token_bytes(32)
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.store = SqlStore(Path(cls.tmp.name) / "t.db")
+        cls.hub = hubmod.Hub(None, PROFILE, store=cls.store)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            cls.port = s.getsockname()[1]
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            cls.api_port = s.getsockname()[1]
+        cls.server = serve(Api(cls.hub, cls.store), cls.api_port)
+        threading.Thread(target=cls.hub.listen, args=("127.0.0.1", cls.port, cls.key), daemon=True).start()
+        time.sleep(.3)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        for dev in cls.hub.devices.values():
+            dev.close()
+            dev.engine.wait(5)
+        cls.store.close()
+        cls.tmp.cleanup()
+
+    def call(self, path, body=None, action=None):
+        import json
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{self.api_port}{path}",
+                                     data=None if body is None else json.dumps(body).encode())
+        if body is not None:
+            req.add_header("Content-Type", "application/json")
+            if action:
+                req.add_header("X-MedicalRadar-Action", action)
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read())
+
+    def test_store_and_api(self):
+        frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:300]
+        fall = packets(SAMPLES / "03_fall" / "uart.bin")
+        a = FakeModule(self.port, self.key, "HRS-2026-0001", frames, fps=40)
+        b = FakeModule(self.port, self.key, "HRS-2026-0002", fall, fps=40)
+        a.start(), b.start()
+        time.sleep(3)
+        code, live = self.call("/api/live")
+        self.assertEqual(code, 200)
+        self.assertEqual({r["serial"] for r in live if r["online"]}, {"HRS-2026-0001", "HRS-2026-0002"})
+        # assignment, then moving another module onto the same bed
+        self.assertEqual(self.call("/api/assign", {"serial": "HRS-2026-0001", "room": "302", "bedNo": 1}, "assign")[0], 200)
+        self.assertEqual(self.call("/api/assign", {"serial": "HRS-2026-0002", "room": "302", "bedNo": 1}, "assign")[0], 200)
+        devices = {d["serial"]: d for d in self.call("/api/devices")[1]}
+        self.assertEqual(devices["HRS-2026-0002"]["label"], "302-1")
+        self.assertIsNone(devices["HRS-2026-0001"]["label"])
+        # POST guards
+        self.assertEqual(self.call("/api/assign", {"serial": "HRS-2026-0001", "room": "302", "bedNo": 2})[0], 403)
+        self.assertEqual(self.call("/api/assign", {"serial": "bad", "room": "302", "bedNo": 2}, "assign")[0], 400)
+        a.closed.wait(30), b.closed.wait(30)
+        time.sleep(1.5)
+        code, hist = self.call("/api/history?label=302-1")
+        self.assertEqual(code, 200)
+        self.assertEqual(hist["serial"], "HRS-2026-0002")
+        self.assertGreater(len(hist["rows"]), 3)
+        self.assertTrue(any(r["fall"] for r in hist["rows"]))
+        events = self.call("/api/events?serial=HRS-2026-0002")[1]
+        kinds = {e["kind"] for e in events}
+        self.assertTrue({"connected", "fall_suspected", "assigned", "disconnected"} <= kinds, kinds)
+        self.assertEqual(self.call("/api/history?label=999-9")[0], 404)
+        live = {r["serial"]: r for r in self.call("/api/live")[1]}
+        self.assertFalse(live["HRS-2026-0001"]["online"])   # stopped modules show offline, no stale values
+        self.assertIsNone(live["HRS-2026-0001"]["heart"])
 
 
 if __name__ == "__main__":
