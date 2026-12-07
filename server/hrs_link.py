@@ -8,12 +8,16 @@ import serial
 
 class Link:
     def __init__(self, port, *, exclusive=None):
-        self.s = serial.Serial(port=None, baudrate=921600, timeout=.02, write_timeout=2,
-                               exclusive=exclusive)
-        self.s.dtr = False
-        self.s.rts = False
-        self.s.port = port
-        self.s.open()
+        if str(port).startswith("socket://"):
+            # COM3 Wi-Fi mode: the gateway serves the same R8BR stream on localhost.
+            self.s = serial.serial_for_url(port, timeout=.02, write_timeout=2)
+        else:
+            self.s = serial.Serial(port=None, baudrate=921600, timeout=.02, write_timeout=2,
+                                   exclusive=exclusive)
+            self.s.dtr = False
+            self.s.rts = False
+            self.s.port = port
+            self.s.open()
         self.buf = bytearray()
         self.notes = deque()
         self.cli = deque()

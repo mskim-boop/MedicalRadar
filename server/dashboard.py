@@ -9,6 +9,7 @@ http://127.0.0.1:8765/ (stdlib only, bound to localhost).
 import argparse
 import json
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -26,6 +27,38 @@ clients_lock = threading.Lock()
 last_status = {"line": None}
 last_fall = None
 last_installation = None
+last_serial = None
+SERIAL_FORMAT = re.compile(r"^HRS-(\d{4})-(\d{4})$")
+REGISTRY = installation_setup.BACKUPS / "hrs_serial_registry.json"
+registry_lock = threading.Lock()
+
+
+def load_registry():
+    try:
+        return json.loads(REGISTRY.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_serial(serial, mac):
+    """Registry maps each assigned serial to the module MAC it was written to."""
+    if not serial or not mac or not SERIAL_FORMAT.match(serial):
+        return
+    with registry_lock:
+        registry = load_registry()
+        if registry.get(serial) != mac:
+            registry[serial] = mac
+            REGISTRY.write_text(json.dumps(registry, indent=1, sort_keys=True), encoding="utf-8")
+
+
+def suggest_serial(mac=None):
+    year = time.strftime("%Y")
+    registry = load_registry()
+    for serial, owner in registry.items():
+        if owner == mac:
+            return serial
+    used = [int(m[2]) for serial in registry if (m := SERIAL_FORMAT.match(serial)) and m[1] == year]
+    return f"HRS-{year}-{max(used, default=0) + 1:04d}"
 
 
 class FallDisplay:
@@ -43,10 +76,10 @@ class FallDisplay:
         change = {"state": state, "at": row["at"], "frame": row["frame"],
                   "observed_start": alarm and row.get("fall") is True, "clear_label": label}
         if alarm:
-            detail = "낙상 발생" if change["observed_start"] else "이전 낙상 상태 확인"
+            detail = "낙상의심" if change["observed_start"] else "이전 낙상의심 상태 확인"
             change["log"] = f"{detail} (프레임 {row['frame']})"
         elif self.previous is not None:
-            change["log"] = f"낙상 해제 — {label or '해제 사유 미확인'} (프레임 {row['frame']})"
+            change["log"] = f"정상 · 낙상 해제 — {label or '해제 사유 미확인'} (프레임 {row['frame']})"
         self.previous = change
         return change
 
@@ -56,9 +89,11 @@ def event_bytes(kind, data):
 
 
 def broadcast(kind, data):
-    global last_fall, last_installation
+    global last_fall, last_installation, last_serial
     msg = event_bytes(kind, data)
     with clients_lock:
+        if kind == "serial":
+            last_serial = data
         if kind == "fall-state":
             last_fall = {k: v for k, v in data.items() if k != "log"}
         elif kind == "installation":
@@ -115,6 +150,19 @@ def pump_stderr(proc, stopping=None):
                 broadcast("installation", json.loads(line.removeprefix("INSTALLATION_JSON ")))
             except ValueError:
                 broadcast("log", {"text": "Invalid installation status", "at": time.time(), "level": "error"})
+        elif line.startswith(("SUMMARY_JSON ", "SERIAL_JSON ", "SERIAL_SET_JSON ")):
+            prefix, _, payload = line.partition(" ")
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                broadcast("log", {"text": line, "at": time.time(), "level": "error"})
+                continue
+            if prefix == "SERIAL_JSON" and not data.get("provisional"):
+                try:
+                    remember_serial(data.get("serial"), data.get("mac"))
+                except OSError as exc:
+                    broadcast("log", {"text": f"시리얼 대장 저장 실패: {exc}", "at": time.time(), "level": "error"})
+            broadcast({"SUMMARY_JSON": "summary", "SERIAL_JSON": "serial", "SERIAL_SET_JSON": "serial-set"}[prefix], data)
         elif line.startswith("FALL_ACK_JSON "):
             try:
                 ack = json.loads(line.removeprefix("FALL_ACK_JSON "))
@@ -252,6 +300,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path in ("/installation/learn", "/installation/restore"):
             self.setup_request()
             return
+        if self.path == "/serial":
+            self.serial_request()
+            return
         if self.path != "/fall-ack":
             self.send_error(404)
             return
@@ -267,7 +318,7 @@ class Handler(BaseHTTPRequestHandler):
             status = last_status["line"] or {}
             active = last_fall and last_fall["state"] == 1
         setup = getattr(self.server, "setup", None)
-        if ((setup and setup.lock.locked()) or not active or status.get("fields", {}).get("wire") != "6" or
+        if ((setup and setup.lock.locked()) or not active or not status.get("fields", {}).get("wire", "0").isdigit() or int(status["fields"]["wire"]) < 6 or
                 time.time() - status["at"] > 3 * STATUS_EVERY_S):
             self.send_error(409, "No active latch on a connected wire-v6 monitor")
             return
@@ -302,6 +353,38 @@ class Handler(BaseHTTPRequestHandler):
         except RuntimeError as exc:
             self.send_json(409, {"error": str(exc)})
 
+    def serial_request(self):
+        host = self.headers.get("Host")
+        port = self.server.server_port
+        if (host not in {f"localhost:{port}", f"127.0.0.1:{port}"} or
+                self.headers.get("Origin") != f"http://{host}" or
+                self.headers.get("X-MedicalRadar-Action") != "serial"):
+            self.send_error(403)
+            return
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 256:
+                raise ValueError("요청 크기가 올바르지 않습니다.")
+            self.connection.settimeout(3)
+            serial = str(json.loads(self.rfile.read(size)).get("serial", "")).strip()
+            if not SERIAL_FORMAT.match(serial):
+                raise ValueError("시리얼은 HRS-2026-0001 형식이어야 합니다.")
+            with clients_lock:
+                current = last_serial
+            if not current or not current.get("mac"):
+                raise RuntimeError("시리얼 기록을 지원하는 장치가 연결되지 않았습니다.")
+            owner = load_registry().get(serial)
+            if owner and owner != current["mac"]:
+                raise RuntimeError(f"{serial}은(는) 다른 모듈(MAC {owner})에 이미 기록되어 있습니다.")
+            if self.server.setup.lock.locked():
+                raise RuntimeError("설치 작업 중에는 시리얼을 기록할 수 없습니다.")
+            send_monitor_command(self.server.monitor_proc, self.server.monitor_lock, f"serial {serial}")
+            self.send_json(202, {"accepted": True})
+        except (TimeoutError, OSError, ValueError, TypeError, AttributeError) as exc:
+            self.send_json(400, {"error": str(exc)})
+        except RuntimeError as exc:
+            self.send_json(409, {"error": str(exc)})
+
     def send_json(self, code, value):
         body = json.dumps(value, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -321,6 +404,10 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif self.path == "/installation":
             self.send_json(200, self.server.setup.snapshot())
+        elif self.path == "/serial":
+            with clients_lock:
+                current = last_serial
+            self.send_json(200, {"current": current, "suggestion": suggest_serial(current and current.get("mac"))})
         elif self.path == "/events":
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -334,6 +421,8 @@ class Handler(BaseHTTPRequestHandler):
                     q.put(event_bytes("fall-state", last_fall))
                 if last_installation is not None:
                     q.put(event_bytes("installation", last_installation))
+                if last_serial is not None:
+                    q.put(event_bytes("serial", last_serial))
                 clients.append(q)
             try:
                 while True:
@@ -393,7 +482,9 @@ main{padding:18px 22px;display:grid;gap:16px;max-width:1200px}
 canvas{width:100%;height:220px;display:block}
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td{padding:4px 0;border-bottom:1px solid var(--line)}td:last-child{text-align:right}
-#log{font:12px/1.5 ui-monospace,Consolas,monospace;max-height:220px;overflow:auto;white-space:pre-wrap}
+#log,#summaryLines{font:12px/1.5 ui-monospace,Consolas,monospace;max-height:220px;overflow:auto;white-space:pre-wrap}
+#serialBadge{font-size:13px;padding:2px 8px;border:1px solid var(--line);border-radius:6px;font-variant-numeric:tabular-nums}
+#serialForm input{padding:5px;border:1px solid var(--line);border-radius:5px;font:inherit;width:150px}
 .legend span{margin-right:14px;font-size:12px}.legend i{display:inline-block;width:10px;height:3px;margin-right:5px;vertical-align:middle}
 .setupFields{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:8px}
 .setupFields label{display:grid;gap:3px;color:var(--mute);font-size:12px}
@@ -401,7 +492,7 @@ table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td{p
 .setupFields input[readonly]{background:var(--bg)} #installationResult{overflow-wrap:anywhere;font-size:12px;color:var(--mute)}
 @media (max-width:800px){.tiles{grid-template-columns:repeat(2,1fr)}.grid2{grid-template-columns:1fr}}
 </style></head><body>
-<header><h1>MedicalRadar · COM3 실시간 모니터</h1><div id="conn"><span class="dot" id="dot"></span><span id="connText">연결 중…</span></div></header>
+<header><h1>MedicalRadar · COM3 실시간 모니터</h1><span id="serialBadge">시리얼 확인 중</span><div id="conn"><span class="dot" id="dot"></span><span id="connText">연결 중…</span></div></header>
 <main>
 <section class="tiles">
  <div class="tile"><div class="k">침대 재실</div><div class="v" id="presence">–</div><div class="s" id="presenceSince"></div></div>
@@ -409,6 +500,11 @@ table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td{p
  <div class="tile"><div class="k">호흡 (회/분, 1분 평균)</div><div class="v" id="rr" style="color:var(--rr)">–</div><div class="s">재실 60초 후부터 출력</div></div>
  <div class="tile"><div class="k">낙상</div><div class="v" id="fall">–</div><div class="s" id="fallLast">경보 없음</div><div id="fallCode"></div>
  <button id="fallAck" type="button" disabled>보호자 수동 확인</button><div id="fallAckStatus" class="s" role="status"></div></div>
+</section>
+<section class="card"><h2>1초 출력 (날짜,시간,시리얼,재실,심박,호흡,낙상)</h2>
+ <div id="summaryLines">출력 대기 중</div>
+ <form id="serialForm"><p>시리얼 기록 <input name="serial" placeholder="HRS-2026-0001" pattern="HRS-\d{4}-\d{4}" required>
+  <button type="submit">모듈에 기록</button> <span id="serialStatus" class="s" role="status"></span></p></form>
 </section>
 <section class="card"><h2>설치 설정 / 빈방 학습</h2>
  <form id="installationForm">
@@ -498,6 +594,23 @@ $("restoreHrp").addEventListener("click",()=>{
 es.addEventListener("setup",e=>{const s=JSON.parse(e.data);setupState(s);if(!s.busy)loadSetup(true);});
 es.addEventListener("installation",()=>loadSetup(true));
 loadSetup(true);
+let summaryCount=0;
+es.addEventListener("summary",e=>{const r=JSON.parse(e.data),box=$("summaryLines");
+ if(!summaryCount++)box.textContent="";
+ const d=document.createElement("div");d.textContent=r.line+(r.clock_synced?"":"  (장치 시각 미동기)");
+ if(r.fall==="낙상의심")d.style.color="var(--bad)";box.prepend(d);while(box.children.length>60)box.lastChild.remove();});
+async function loadSerial(){try{const r=await fetch("/serial",{cache:"no-store"});const s=await r.json();
+ const f=$("serialForm").elements.serial;if(!f.value)f.value=s.suggestion;}catch{}}
+es.addEventListener("serial",e=>{const s=JSON.parse(e.data);
+ $("serialBadge").textContent=`${s.serial}${s.provisional?" (임시)":""} · 시각 ${s.time==="synced"?"동기":"미동기"}`;
+ $("serialBadge").style.color=s.provisional?"var(--warn)":"var(--ink)";loadSerial();});
+es.addEventListener("serial-set",e=>{const a=JSON.parse(e.data);
+ $("serialStatus").textContent=a.ok?"기록 완료":`기록 실패 · ${a.result}`;$("serialStatus").style.color=a.ok?"var(--ok)":"var(--bad)";});
+$("serialForm").addEventListener("submit",async e=>{e.preventDefault();const serial=e.target.elements.serial.value.trim();
+ if(!confirm(`이 모듈의 시리얼을 ${serial}(으)로 기록할까요?`))return;$("serialStatus").textContent="기록 중";
+ try{const r=await fetch("/serial",{method:"POST",headers:{"X-MedicalRadar-Action":"serial","Content-Type":"application/json"},body:JSON.stringify({serial})});
+  if(!r.ok){const d=await r.json();throw Error(d.error||"기록 요청 실패");}}catch(err){$("serialStatus").textContent=err.message;$("serialStatus").style.color="var(--bad)";}});
+loadSerial();
 es.onopen=()=>{$("dot").style.background="var(--ok)";$("connText").textContent="연결됨";};
 es.onerror=()=>{$("dot").style.background="var(--bad)";$("connText").textContent="연결 끊김 (재시도 중)";};
 let queueDepth=null, vitalLatency=null, vitalFrame=null;
@@ -542,10 +655,10 @@ es.addEventListener("fall-state",e=>{const f=JSON.parse(e.data),alarm=f.state===
  knowLatchedFall=true;
  activeFall=alarm;ackButton();
  $("fallCode").textContent=`fall_state=${f.state}`;
- $("fall").textContent=alarm?"낙상":"정상";
+ $("fall").textContent=alarm?"낙상의심":"정상";
  $("fall").style.color=alarm?"var(--bad)":"var(--ink)";
  const at=new Date(f.at*1000).toLocaleTimeString();
- $("fallLast").textContent=alarm?(f.observed_start?`시작 ${at}`:`연결 전 낙상 · 첫 확인 ${at}`):
+ $("fallLast").textContent=alarm?(f.observed_start?`시작 ${at}`:`연결 전 낙상의심 · 첫 확인 ${at}`):
   f.clear_label?`해제 ${f.clear_label}`:"경보 없음";
  if(f.log)log(f.log,alarm?"error":"");
 });
@@ -555,7 +668,7 @@ es.addEventListener("row",e=>{const r=JSON.parse(e.data);
  vitalLatency=r.vitals_latency_ms??null;vitalFrame=r.frame;timing();
 });
 es.addEventListener("status",e=>{const s=JSON.parse(e.data);const t=$("status");t.innerHTML="";
- canFallAck=s.fields.wire==="6";ackButton();
+ canFallAck=Number(s.fields.wire)>=6;ackButton();
  for(const[k,v]of Object.entries(s.fields)){if(k==="bt_release")continue;const tr=t.insertRow();tr.insertCell().textContent=LABEL[k]||k;
   const c=tr.insertCell();c.textContent=/^\d+$/.test(v)?Number(v).toLocaleString():v;
   if(k==="front_us"&&Number(v)>=80000)c.style.color="var(--bad)";

@@ -316,7 +316,7 @@ def replay(link, case, root, limit, profile_crc, timeout, paced, repeat, bandica
         stats += ("overflow", "gaps", "rx_fifo", "rx_full", "rx_peak", "rx_stack", "rx_ring")
     report["board_status"] = {k: int(values[k]) for k in stats}
     if (report["board_status"]["frames"] != target*repeat or
-            values["state"] != "READY" or values["wire"] != "6" or int(values["queue_depth"]) != 0):
+            values["state"] != "READY" or values["wire"] not in ("6", "7") or int(values["queue_depth"]) != 0):
         raise ValueError(f"{name}: incomplete HIL run or unready board: {status}")
     return report, times
 

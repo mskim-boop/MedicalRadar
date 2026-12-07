@@ -40,6 +40,13 @@ def record(text):
     return body + f"*{zlib.crc32(body):08x}\n".encode("ascii")
 
 
+
+def without_time_sync(writes):
+    """Wire v7 monitors send one SET_TIME after the first status; older firmware ignores it."""
+    synced = [w for w in writes if w.startswith(b"C:SET_TIME ")]
+    assert len(synced) <= 1 and all(w[11:-1].isdigit() for w in synced), synced
+    return [w for w in writes if not w.startswith(b"C:SET_TIME ")]
+
 class SimulatedSerial:
     """Only in-memory bytes, with short reads to split the R8BR envelopes."""
     def __init__(self, data=b""):
@@ -174,7 +181,7 @@ class MonitorCases(unittest.TestCase):
         session.start()
         sim.data.extend(packet(1, b"FALL_ACK\r\nCLEARED\nDone\nmmwDemo:/>\n"))
         session.handle_command("FALL_ACK")
-        self.assertEqual(sim.writes, [b"C:profileStatus\n", b"C:FALL_ACK\n"])
+        self.assertEqual(without_time_sync(sim.writes), [b"C:profileStatus\n", b"C:FALL_ACK\n"])
         ack = json.loads(stderr.getvalue().splitlines()[-1].removeprefix("FALL_ACK_JSON "))
         self.assertEqual(ack, {"ok": True, "result": "CLEARED"})
         sim.data.extend(packet(2, record("BP2,170,0,0,26750,1,0,4,7169,2,3834,2264,73,2,0,0")))
@@ -200,7 +207,7 @@ class MonitorCases(unittest.TestCase):
         session.start()
         sim.data.extend(packet(0, b"VENDOR_RUN_RESET"))
         session.poll()
-        self.assertEqual(sim.writes, [b"C:profileStatus\n"])
+        self.assertEqual(without_time_sync(sim.writes), [b"C:profileStatus\n"])
         self.assertEqual(json.loads(stdout.getvalue()), {
             "frame": 4294967295, "heart_bpm": 73.1, "respiration_per_min": 15.1,
             "presence": True, "fall": False,
@@ -229,7 +236,7 @@ class MonitorCases(unittest.TestCase):
         session.start()
         session.handle_command("empty " + "a" * 32)
         session.handle_command("empty")
-        self.assertEqual(sim.writes, [b"C:profileStatus\n"])
+        self.assertEqual(without_time_sync(sim.writes), [b"C:profileStatus\n"])
         self.assertEqual(stdout.getvalue(), "")
         self.assertIn("calibration is provisioned offline as HRP2", stderr.getvalue())
 
@@ -239,7 +246,7 @@ class MonitorCases(unittest.TestCase):
         sim.data.extend(profile_reply("PROFILE_INVALID"))
         with self.assertRaisesRegex(monitor.ProfileNotReady, "state=PROFILE_INVALID"):
             session.handle_command("status")
-        self.assertEqual(sim.writes, [b"C:profileStatus\n", b"C:profileStatus\n"])
+        self.assertEqual(without_time_sync(sim.writes), [b"C:profileStatus\n", b"C:profileStatus\n"])
         self.assertIn("state=PROFILE_INVALID", stderr.getvalue())
         self.assertEqual(stdout.getvalue(), "")
 
@@ -347,14 +354,17 @@ class DashboardCases(unittest.TestCase):
         self.assertNotIn("log", display.accept(normal))
         start = display.accept({"frame": 22, "at": 1.1, "fall_state": 1, "fall": True})
         self.assertTrue(start["observed_start"])
+        self.assertTrue(start["log"].startswith("낙상의심 ("))
         self.assertIsNone(display.accept({"frame": 23, "at": 1.2, "fall_state": 1, "fall": True}))
         self.assertIsNone(display.accept({"frame": 24, "at": 1.3, "presence": None, "fall_state": None}))
         self.assertEqual(display.previous, start)
         end = display.accept({"frame": 25, "at": 1.4, "fall_state": 0, "fall_clear_reason": "presence"})
+        self.assertTrue(end["log"].startswith("정상 · "))
         self.assertIn("재실 확인", end["log"])
         self.assertIsNone(display.accept({**normal, "frame": 26}))
         attached = dashboard.FallDisplay().accept({"frame": 25, "at": 1.7, "fall_state": 1, "fall": False})
         self.assertFalse(attached["observed_start"])
+        self.assertIn("낙상의심", attached["log"])
 
     def test_scene_event_not_folded_into_joined_row_feed(self):
         class Child:

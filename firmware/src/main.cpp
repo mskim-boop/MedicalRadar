@@ -3,6 +3,9 @@
 #include <esp_heap_caps.h>
 #include <esp_bt.h>
 #include <esp_partition.h>
+#include <esp_timer.h>
+#include <esp_ota_ops.h>
+#include <time.h>
 #include <freertos/semphr.h>
 #include <atomic>
 #include <memory>
@@ -94,6 +97,14 @@ uint32_t rawLast = 0, rawDeadline = 0;
 uint8_t savedFall = fall_normal;
 uint32_t fallStoreAttempt = 0;
 bool fallStoreError = false;
+// Module identity and the 1 Hz SUM1 summary line (output only; no algorithm state).
+constexpr const char *idNamespace = "hrs_id", *idKey = "serial";
+char serialNo[16] = "";
+bool serialProvisional = true, clockSynced = false, sumHaveScene = false, sumFall = false;
+int64_t clockOffsetMs = 0;
+int sumPresence = -1, sumHeart = -1, sumBreath = -1;
+uint32_t sumHeartAt = 0, sumBreathAt = 0, sumLastAt = 0;
+constexpr uint32_t vitalsHoldMs = 10000;
 #endif
 
 // Compact 20-frame ring. Hardware UART is drained on the Arduino core even
@@ -596,10 +607,84 @@ void saveFall(Measurement &m) {
         monitor->restore_fall(fall_latched);
     }
 }
+bool validSerial(const char *s) {
+    if (strlen(s) != 13 || strncmp(s, "HRS-", 4) || s[8] != '-') return false;
+    for (int i : {4, 5, 6, 7, 9, 10, 11, 12})
+        if (s[i] < '0' || s[i] > '9') return false;
+    return true;
+}
+void loadSerial() {
+    nvs_handle_t handle;
+    char stored[16]{};
+    size_t len = sizeof(stored);
+    if (nvs_open(idNamespace, NVS_READONLY, &handle) == ESP_OK) {
+        if (nvs_get_str(handle, idKey, stored, &len) != ESP_OK) stored[0] = 0;
+        nvs_close(handle);
+    }
+    if (validSerial(stored)) {
+        strcpy(serialNo, stored);
+        serialProvisional = false;
+    } else {
+        const uint64_t mac = ESP.getEfuseMac();
+        snprintf(serialNo, sizeof(serialNo), "HRS-%02X%02X%02X", unsigned((mac >> 24) & 0xff),
+                 unsigned((mac >> 32) & 0xff), unsigned((mac >> 40) & 0xff));
+        serialProvisional = true;
+    }
+}
+bool saveSerial(const char *s) {
+    nvs_handle_t handle;
+    auto status = nvs_open(idNamespace, NVS_READWRITE, &handle);
+    if (status == ESP_OK) {
+        status = nvs_set_str(handle, idKey, s);
+        if (status == ESP_OK) status = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (status != ESP_OK) return false;
+    strcpy(serialNo, s);
+    serialProvisional = false;
+    return true;
+}
+void emitSummary() {
+    char date[11] = "-", clock[9] = "-", heart[8] = "-", breath[8] = "-";
+    if (clockSynced) {
+        // The host sends local wall-clock milliseconds; convert without newlib time/locale code.
+        const int64_t seconds = (clockOffsetMs + esp_timer_get_time()/1000) / 1000;
+        const int64_t days = seconds / 86400;
+        const int secOfDay = int(seconds % 86400);
+        const int64_t z = days + 719468, era = z / 146097;
+        const unsigned doe = unsigned(z - era*146097);
+        const unsigned yoe = (doe - doe/1460 + doe/36524 - doe/146096) / 365;
+        const unsigned doy = doe - (365*yoe + yoe/4 - yoe/100);
+        const unsigned mp = (5*doy + 2) / 153;
+        const unsigned day = doy - (153*mp + 2)/5 + 1, month = mp < 10 ? mp + 3 : mp - 9;
+        const int year = int(yoe + era*400) + (month <= 2);
+        snprintf(date, sizeof(date), "%04d-%02u-%02u", year, month, day);
+        snprintf(clock, sizeof(clock), "%02d:%02d:%02d", secOfDay/3600, secOfDay/60%60, secOfDay%60);
+    }
+    const uint32_t now = millis();
+    const bool empty = sumPresence == 0;
+    if (!empty && sumHeart > 0 && now-sumHeartAt <= vitalsHoldMs)
+        snprintf(heart, sizeof(heart), "%d.%d", sumHeart/10, sumHeart%10);
+    if (!empty && sumBreath > 0 && now-sumBreathAt <= vitalsHoldMs)
+        snprintf(breath, sizeof(breath), "%d.%d", sumBreath/10, sumBreath%10);
+    const char *presence = sumPresence > 0 ? "재실" : sumPresence == 0 ? "공실" : "판정중";
+    char line[160];
+    int n = snprintf(line, sizeof(line), "SUM1,%s,%s,%s,%s,%s,%s,%s", date, clock, serialNo, presence,
+                     heart, breath, sumFall ? "낙상의심" : "정상");
+    if (n <= 0 || size_t(n)+11 > sizeof(line)) return;
+    const auto crc = crc32_ieee(reinterpret_cast<const uint8_t *>(line), size_t(n));
+    n += snprintf(line+n, sizeof(line)-n, "*%08lx\n", (unsigned long)crc);
+    emit(2, reinterpret_cast<const uint8_t *>(line), uint16_t(n));
+}
 #endif
 uint32_t publishScene(const Measurement &m, const FloorReading &floor, uint32_t accepted, unsigned depth) {
     char line[100];
     const uint32_t elapsed = micros()-accepted;
+#ifndef HRS_HIL
+    sumPresence = m.presence;
+    sumFall = m.fall_code == fall_latched;
+    sumHaveScene = true;
+#endif
     emitMeasurement(line, snprintf(line, sizeof(line), "BP2,%lu,%d,%d,%lu,%u,%u,%u,%d,%d,%d,%d,%d,%u,%u,%u", (unsigned long)m.frame,
                                    m.presence, m.fall, (unsigned long)elapsed, depth,
                                    unsigned(m.fall_code == fall_latched),
@@ -625,6 +710,11 @@ void publishFrame(const DspSlot &slot) {
     historyOverruns = slot.overruns;
     historyPeak = slot.peak;
     publishVitals(m, elapsed, false);
+#ifndef HRS_HIL
+    const int heartRate = wire_rate(m.rates.heart), breathRate = wire_rate(m.rates.breath);
+    if (heartRate > 0) { sumHeart = heartRate; sumHeartAt = millis(); }
+    if (breathRate > 0) { sumBreath = breathRate; sumBreathAt = millis(); }
+#endif
 #ifdef HRS_HIL
     if (hilActive) {
         if (hilHaveFrame && m.frame-hilLast != 1) ++hilGaps;
@@ -873,6 +963,41 @@ void commandLine(const char *s) {
             snprintf(info, sizeof(info), "raw_count=%u raw_gaps=%u raw_pending=%u", rawCount, rawGaps, rawRemaining);
             reply(s+2, info, true);
         }
+    } else if (!strncmp(s, "C:SET_SERIAL ", 13)) {
+        if (!validSerial(s+13)) reply(s+2, "INVALID_SERIAL", false);
+        else if (!saveSerial(s+13)) reply(s+2, "STORE_FAILED", false);
+        else reply(s+2, serialNo, true);
+    } else if (!strcmp(s, "C:serialStatus")) {
+        char info[80];
+        const uint64_t mac = ESP.getEfuseMac();
+        snprintf(info, sizeof(info), "serial=%s provisional=%d time=%s mac=%02X%02X%02X%02X%02X%02X", serialNo,
+                 int(serialProvisional), clockSynced ? "synced" : "unsynced",
+                 unsigned(mac & 0xff), unsigned((mac >> 8) & 0xff), unsigned((mac >> 16) & 0xff),
+                 unsigned((mac >> 24) & 0xff), unsigned((mac >> 32) & 0xff), unsigned((mac >> 40) & 0xff));
+        reply("serialStatus", info, true);
+    } else if (!strncmp(s, "C:SET_TIME ", 11)) {
+        char *end = nullptr;
+        const unsigned long long ms = strtoull(s+11, &end, 10);
+        if (end == s+11 || *end || ms < 1600000000000ULL || ms > 4102444800000ULL) {
+            reply(s+2, "INVALID_TIME", false);
+        } else {
+            clockOffsetMs = int64_t(ms) - esp_timer_get_time()/1000;
+            clockSynced = true;
+            reply(s+2, "TIME_SET", true);
+        }
+    } else if (!strcmp(s, "C:BOOT_WIFI_MODE")) {
+        // Wi-Fi mode lives in app1 (firmware/wifi); the PC gateway runs this same processor.
+        const auto *wifiApp = esp_partition_find_first(ESP_PARTITION_TYPE_APP, ESP_PARTITION_SUBTYPE_APP_OTA_1, nullptr);
+        esp_app_desc_t desc;
+        if (!wifiApp || esp_ota_get_partition_description(wifiApp, &desc) != ESP_OK ||
+            esp_ota_set_boot_partition(wifiApp) != ESP_OK) {
+            reply("BOOT_WIFI_MODE", "WIFI_APP_MISSING", false);
+        } else {
+            reply("BOOT_WIFI_MODE", "REBOOTING", true);
+            Serial.flush();
+            delay(300);
+            esp_restart();
+        }
     } else if (!strcmp(s, "C:FALL_ACK")) {
         if (!pipelineReady || !monitor) {
             reply("FALL_ACK", "NOT_READY", false);
@@ -895,7 +1020,7 @@ void commandLine(const char *s) {
         snprintf(info, sizeof(info),
                  "HRS_GUI2 state=%s radar=%s frames=%lu bad=%lu overflow=%lu history_overrun=%lu history_peak=%lu "
                  "max_us=%lu dram_free=%u dram_min=%u largest=%u stack_free=%u bt_release=%d gaps=%lu data_rx=%u "
-                 "front_us=%lu queue_peak=%lu queue_drop=%lu worker_stack=%lu wire=6 queue_depth=%lu queue_capacity=%u helper_stack=%lu "
+                 "front_us=%lu queue_peak=%lu queue_drop=%lu worker_stack=%lu wire=7 queue_depth=%lu queue_capacity=%u helper_stack=%lu "
                  "rx_fifo=%u rx_full=%u rx_peak=%u rx_stack=%u rx_ring=%u",
                  profileState, running ? "RUN" : "WAIT", (unsigned long)frames, (unsigned long)badFrames,
                  (unsigned long)overflows, (unsigned long)historyOverruns,
@@ -931,6 +1056,7 @@ void setup() {
     else profileState = "SPECTRUM_MEMORY_ERROR";
 #ifndef HRS_HIL
     if (monitor) loadFall();
+    loadSerial();
     uartReady = startUart(cliPort, 115200, 10, 9, 1024, &cliEvents) &&
                 startUart(ingressPort, 921600, UART_PIN_NO_CHANGE, 18, driverRxBytes, &ingressEvents, 0, 32);
 #endif
@@ -961,7 +1087,12 @@ void setup() {
         uartReady = false;
     }
     note(!uartReady ? "UART_INIT_FAILED" : pipelineReady ?
-         "HRS_GUI2_READY BP2 BV2" : "HRS_GUI2_NO_MEASUREMENTS");
+         "HRS_GUI2_READY BP2 BV2 SUM1" : "HRS_GUI2_NO_MEASUREMENTS");
+    {
+        char id[48];
+        snprintf(id, sizeof(id), "HRS_SERIAL %s%s", serialNo, serialProvisional ? " provisional" : "");
+        note(id);
+    }
     if (uartReady) resetRadar();
 #endif
 }
@@ -1056,5 +1187,12 @@ void loop() {
         autoConfig();
     }
     drainResults();
+#ifndef HRS_HIL
+    if (pipelineReady && sumHaveScene && millis()-sumLastAt >= 1000) {
+        const uint32_t now = millis();
+        sumLastAt = now-sumLastAt < 2000 ? sumLastAt+1000 : now;
+        emitSummary();
+    }
+#endif
     delay(1);
 }

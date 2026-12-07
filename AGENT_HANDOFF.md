@@ -88,3 +88,7 @@ python -B server/server_empty_monitor.py --port COM3
 ```
 
 [최종 위치 및 상태](FINAL.md) · [설치 설정·빈방 학습](reports/CHG-0013.md) · [체크섬](releases/medicalradar-com3-refactor-10/SHA256SUMS)
+
+
+## 2026-12-07 · refactor-11 (wire v7)
+- 1초 요약 줄 `SUM1,날짜,시간,시리얼,재실,심박,호흡,낙상의심|정상`. 명령은 `SET_SERIAL HRS-YYYY-NNNN`, `serialStatus`, `SET_TIME <로컬 epoch ms>`. 대시보드에서 시리얼을 기록하고, 대장은 `MedicalRadar_backups\hrs_serial_registry.json`이다. 자세한 내용은 [CHG-0015](reports/CHG-0015.md).

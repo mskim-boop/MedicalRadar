@@ -1,14 +1,46 @@
 """CRC-checked HRS measurements and bounded, capture-ordered frame joining."""
 from collections import OrderedDict
+import re
 import zlib
 
 FALL_CLEAR_REASONS = {0: None, 1: "presence", 2: "floor_quiet", 3: "floor_departure", 4: "manual"}
+
+
+SUMMARY_FIELDS = ("date", "time", "serial", "presence", "heart_bpm", "respiration_per_min", "fall")
+SUMMARY_COLUMNS = ("날짜", "시간", "시리얼", "재실", "심박", "호흡", "낙상")
+SERIAL_PATTERN = re.compile(r"^HRS-(\d{4}-\d{4}|[0-9A-F]{6})$")
+
+
+def summary(body):
+    """SUM1 (wire v7): one human-readable line per second, made by the firmware."""
+    try:
+        fields = body.decode("utf-8").split(",")[1:]
+    except UnicodeDecodeError as error:
+        raise ValueError("Invalid summary text") from error
+    if len(fields) != len(SUMMARY_FIELDS):
+        raise ValueError("Unexpected summary field count")
+    row = dict(zip(SUMMARY_FIELDS, fields))
+    synced = row["date"] != "-"
+    if synced != (row["time"] != "-") or (synced and not (
+            re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["date"]) and re.fullmatch(r"\d{2}:\d{2}:\d{2}", row["time"]))):
+        raise ValueError("Invalid summary time")
+    if not SERIAL_PATTERN.match(row["serial"]) or row["presence"] not in ("재실", "공실", "판정중") \
+            or row["fall"] not in ("낙상의심", "정상"):
+        raise ValueError("Invalid summary state")
+    for key in ("heart_bpm", "respiration_per_min"):
+        if row[key] != "-" and not re.fullmatch(r"\d{1,3}\.\d", row[key]):
+            raise ValueError("Invalid summary vital sign")
+    row["clock_synced"] = synced
+    row["line"] = ",".join(fields)
+    return row
 
 
 def decode(line):
     body, checksum = line.strip().rsplit(b"*", 1)
     if len(checksum) != 8 or int(checksum, 16) != zlib.crc32(body):
         raise ValueError("CRC mismatch")
+    if body.startswith(b"SUM1,"):
+        return b"SUM1", summary(body)
     kind, *fields = body.split(b",")
     values = list(map(int, fields))
     if len(values) != 5 and not (kind == b"BP2" and len(values) in (7, 9, 15)):

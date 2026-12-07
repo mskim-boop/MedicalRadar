@@ -6,6 +6,8 @@
 
 | 날짜 | 버전 | 변경 |
 |---|---|---|
+| 2026-12-07 | `medicalradar-com3-wifi-1` | COM3 무선 모드 추가. app1(0x1f0000) 브리지가 TI 프레임을 TLS-PSK(`hrs-com3-v1`, 192.168.0.4:55011)로 보내고, PC `server/wifi_gateway.py`가 같은 C++ 엔진(`firmware/gui_parity/live.cpp`)으로 계산해 USB와 같은 R8BR(wire 7)을 `socket://127.0.0.1:55012`로 제공한다. `C:BOOT_WIFI_MODE`/`C:BOOT_USB_MODE`, 낙상 상태 NVS 미러. 엔진은 Bandicam 3구간 1,589프레임에서 replay와 차이 0, 실측 60초 600프레임 누락 0. Garmin BLE 심박 정확도 비교·저장 GUI(`server/hr_compare.py`). |
+| 2026-12-07 | `medicalradar-com3-refactor-11` | 모듈 시리얼(NVS, `SET_SERIAL`)과 시각 동기(`SET_TIME`), 1초 요약 줄 SUM1(날짜,시간,시리얼,재실,심박,호흡,낙상의심/정상)과 일별 CSV, 대시보드 시리얼 기록을 추가했다. wire v7. 알고리즘 변경 없음. COM3 130초 실측 누락 0. [CHG-0015](reports/CHG-0015.md) |
 | 2026-12-07 | `medicalradar-com3-refactor-10` | COM3 설치값 편집과 GUI 방식 빈방 학습, 원시 캡처 보관, HRP2 백업·적용·복원 패널을 추가했다. 기존 HRP2 바이트 일치, HIL 4,658프레임 일치, 실제 빈방 180프레임 무누락 및 적용·복원을 확인했다. [CHG-0013](reports/CHG-0013.md) |
 | 2026-12-07 | `medicalradar-com3-refactor-9` | 재실 첫 True 또는 바닥 변동폭 0.25 dB 미만 2초로 해제한다. 보호자 `FALL_ACK`와 wire v6를 추가했다. COM3 복원 경보 12:18:19.458 자동 해제, HIL 4,658프레임 일치, 일반 61.136초 무누락. [CHG-0012](reports/CHG-0012.md) |
 | 2026-12-07 | `medicalradar-com3-refactor-8` | 총전력 단독 해제를 제거하고 기립·공간 공실 확인 및 wire v5 진단을 추가했다. 무동작 기록 재생에서 퇴실 후 12.765초에 해제. COM3 HIL 4,658프레임 일치, 일반 앱 61.005초 무누락. [CHG-0011](reports/CHG-0011.md) |

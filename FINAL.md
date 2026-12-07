@@ -4,6 +4,9 @@
 
 # MedicalRadar COM3 릴리스
 
+## 2026-12-07 · `medicalradar-com3-refactor-11` · 시리얼·1초 요약 출력
+- COM3 앱을 refactor-11로 교체했다(SHA-256 `6731c283…`). HRP2는 그대로 두었다. 시리얼 `HRS-2026-0001`을 기록했다. 1초 요약 줄과 일별 CSV는 `MedicalRadar_backups\hrs_<시리얼>_<날짜>.csv`에 쌓인다. [CHG-0015](reports/CHG-0015.md)
+
 ## 2026-12-07 · `medicalradar-com3-refactor-10` · COM3 학습·적용·복원 검증 완료
 
 - 기준 커밋 `2caabeabf9478e08020d731c01a5717eacd550f1`과 로컬 변경으로 빌드했다. 새 커밋·태그·푸시는 없었다. [COM3 앱 소스](firmware/src/main.cpp), [대시보드](server/dashboard.py), [학습·복원 코드](server/installation_setup.py), [변경·검증 보고서](reports/CHG-0013.md).

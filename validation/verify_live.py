@@ -19,7 +19,7 @@ def ready_status(link, timeout=6.):
     raw = command(link, "profileStatus", timeout=timeout).decode("ascii")
     prefix, *fields = raw.split()
     status = dict(field.split("=", 1) for field in fields)
-    if prefix != "HRS_GUI2" or status["state"] != "READY" or status["wire"] != "6":
+    if prefix != "HRS_GUI2" or status["state"] != "READY" or status["wire"] not in ("6", "7"):
         raise ValueError(f"normal firmware/profile is not ready: {raw}")
     return {k: int(v) if v.isdecimal() else v for k, v in status.items()}
 
