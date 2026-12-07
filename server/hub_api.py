@@ -3,7 +3,7 @@
 GET  /api/health
 GET  /api/devices                      modules with assignment and online state
 GET  /api/live                         latest 1 Hz row per module (bed label = "<room>-<bedNo>")
-GET  /api/history?serial=|label=&from=&to=&limit=
+GET  /api/history?serial=|label=&from=&to=&limit=&step=1|60   (60: per-minute means)
 GET  /api/events?serial=&from=&to=&kind=&limit=
 POST /api/assign    {"serial": "...", "room": "302", "bedNo": 1}   (room null = unassign)
 POST /api/fall-ack  {"serial": "..."}
@@ -90,7 +90,10 @@ class Api:
             if not serial:
                 raise LookupError("unknown serial or bed label")
             start, end, limit = self.span(query)
-            return {"serial": serial, "rows": self.store.history(serial, start, end, limit)}
+            step = int((query.get("step") or ["1"])[0])
+            if step not in (1, 60):
+                raise ValueError("step must be 1 or 60 seconds")
+            return {"serial": serial, "step": step, "rows": self.store.history(serial, start, end, limit, step)}
         if path == "/api/events":
             start, end, limit = self.span(query)
             kind = (query.get("kind") or [None])[0]

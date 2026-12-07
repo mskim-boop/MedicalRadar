@@ -235,6 +235,12 @@ class StoreApiTest(unittest.TestCase):
         kinds = {e["kind"] for e in events}
         self.assertTrue({"connected", "fall_suspected", "assigned", "disconnected"} <= kinds, kinds)
         self.assertEqual(self.call("/api/history?label=999-9")[0], 404)
+        code, minutes = self.call("/api/history?label=302-1&step=60")
+        self.assertEqual(code, 200)
+        self.assertLessEqual(len(minutes["rows"]), 2)   # a few seconds of data -> 1-2 minute buckets
+        self.assertTrue(any(r["fall"] for r in minutes["rows"]))
+        self.assertTrue(all(r["ts"].endswith(":00") for r in minutes["rows"]))
+        self.assertEqual(self.call("/api/history?label=302-1&step=5")[0], 400)
         live = {r["serial"]: r for r in self.call("/api/live")[1]}
         self.assertFalse(live["HRS-2026-0001"]["online"])   # stopped modules show offline, no stale values
         self.assertIsNone(live["HRS-2026-0001"]["heart"])

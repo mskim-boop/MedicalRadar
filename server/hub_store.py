@@ -114,7 +114,15 @@ class Store:
     def devices(self):
         return self._read("SELECT * FROM devices ORDER BY room IS NULL, room, bed_no, serial")
 
-    def history(self, serial, start, end, limit):
+    def history(self, serial, start, end, limit, step=1):
+        """1 Hz rows, or per-minute rows (step=60): mean heart/breath, any fall, 재실 > 공실 > 판정중."""
+        if step == 60:
+            return self._read(
+                "SELECT substr(ts,1,16)||':00' AS ts, "
+                "CASE WHEN SUM(presence='재실')>0 THEN '재실' WHEN SUM(presence='공실')>0 THEN '공실' "
+                "ELSE '판정중' END AS presence, ROUND(AVG(heart),1) AS heart, ROUND(AVG(breath),1) AS breath, "
+                "MAX(fall) AS fall FROM measurements WHERE serial=? AND ts>=? AND ts<=? "
+                "GROUP BY substr(ts,1,16) ORDER BY 1 LIMIT ?", (serial, start, end, limit))
         return self._read("SELECT ts, presence, heart, breath, fall FROM measurements "
                           "WHERE serial=? AND ts>=? AND ts<=? ORDER BY ts LIMIT ?", (serial, start, end, limit))
 
