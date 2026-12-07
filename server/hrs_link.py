@@ -18,6 +18,9 @@ class Link:
         self.notes = deque()
         self.cli = deque()
         self.data = bytearray()
+        self.raw = deque(maxlen=32)
+        self.raw_dropped = 0
+        self.channel_bytes = [0, 0, 0, 0]
 
     def cmd(self, line):
         self.s.write((line + "\n").encode("ascii"))
@@ -35,7 +38,7 @@ class Link:
                 if len(self.buf) < 11:
                     break
                 channel, size, _ = struct.unpack_from("<BHI", self.buf, 4)
-                if channel > 2 or size > 1024:
+                if channel > 3 or size > (16384 + 4 if channel == 3 else 1024):
                     del self.buf[0]
                     continue
                 end_of_packet = 11 + size
@@ -43,12 +46,16 @@ class Link:
                     break
                 payload = bytes(self.buf[11:end_of_packet])
                 del self.buf[:end_of_packet]
+                self.channel_bytes[channel] += end_of_packet
                 if channel == 0:
                     self.notes.append(payload)
                 elif channel == 1:
                     self.cli.append(payload)
-                else:
+                elif channel == 2:
                     self.data.extend(payload)
+                else:
+                    self.raw_dropped += int(len(self.raw) == self.raw.maxlen)
+                    self.raw.append(payload)
 
     def close(self):
         self.s.close()

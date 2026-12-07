@@ -181,22 +181,43 @@ bool Vitals::seal() {
                 auto z = current_high[t][ix];
                 return c == 0 ? z.re : z.im;
             };
+            // Pick the shortest reversible encoding for this signed component.
+            // 0..14: capped Rice delta, 15: raw, 16..31: packed offsets from min.
             std::array<unsigned, block_rows-1> d;
-            for (unsigned t = 1; t < block_rows; ++t)
-                d[t-1] = zigzag(sample(t) - sample(t-1));
-            unsigned cost = 16*block_rows, k = 15;
-            for (unsigned i = 0; i < 15; ++i) {
+            int lo = sample(0), hi = lo, prev = lo;
+            for (unsigned t = 1; t < block_rows; ++t) {
+                const int v = sample(t);
+                lo = std::min(lo, v);
+                hi = std::max(hi, v);
+                d[t-1] = zigzag(v - prev);
+                prev = v;
+            }
+            const unsigned span = unsigned(hi - lo);
+            const unsigned width = span ? 32 - unsigned(__builtin_clz(span)) : 0;
+            unsigned cost = 16*block_rows, mode = 15;
+            if (16 + width*block_rows < cost) {
+                cost = 16 + width*block_rows;
+                mode = 16 + width;
+            }
+            for (unsigned i = 0; i < 15 && 16 + (1+i)*(block_rows-1) < cost; ++i) {
                 unsigned bits = 16;
                 for (auto v : d) bits += std::min(v >> i, 15u) + 1 + ((v >> i) >= 15 ? 16u : i);
                 if (bits < cost) {
                     cost = bits;
-                    k = i;
+                    mode = i;
                 }
             }
-            if (raw_used + b.raw_bits + cost + 4 > raw_bytes * 8)
+            if (raw_used + b.raw_bits + cost + 5 > raw_bytes * 8)
                 return false;
-            b.raw_bits += cost + 4;
-            put_bits(raw_end, k, 4);
+            b.raw_bits += cost + 5;
+            put_bits(raw_end, mode, 5);
+            if (mode >= 16) {
+                put_bits(raw_end, uint16_t(lo), 16);
+                for (unsigned t = 0; t < block_rows; ++t)
+                    put_bits(raw_end, unsigned(sample(t) - lo), mode - 16);
+                continue;
+            }
+            const unsigned k = mode;
             put_bits(raw_end, uint16_t(sample(0)), 16);
             for (unsigned t = 1; t < block_rows; ++t) {
                 if (k == 15 || (d[t-1] >> k) >= 15) {
@@ -215,6 +236,10 @@ bool Vitals::seal() {
     }
     raw_used += b.raw_bits;
     peak_raw = std::max(peak_raw, raw_used);
+    return true;
+}
+
+void Vitals::quantize_phase(HistoryStorage::Block &b) {
     for (auto &r : b.phase)
         r.fill(0);
     for (unsigned ix = 0; ix < low_paths; ++ix) {
@@ -240,7 +265,6 @@ bool Vitals::seal() {
             b.phase[t][ix/4] |= uint8_t(q << ((ix%4)*2));
         }
     }
-    return true;
 }
 
 void Vitals::prepare(const IQ &iq, VitalInput &input) {
@@ -258,6 +282,24 @@ void Vitals::prepare(const IQ &iq, VitalInput &input) {
     }
 }
 void Vitals::append(const VitalInput &input) {
+    if (work_row == block_rows) {
+        // The preceding evaluation read all 400 rows, including the newest
+        // high-band I/Q directly from current_high. The next evaluation is
+        // exactly 20 contiguous inputs away. Its oldest 20 rows have expired
+        // now, so reclaim that slot before preserving the preceding newest
+        // block and overwriting current_high. At most 19 blocks use the ring.
+        const unsigned next = (work_block + 1) % blocks;
+        auto &expired = storage.block(next);
+        raw_used -= expired.raw_bits;
+        expired.raw_bits = 0;
+        if (!seal()) {
+            ++history_overruns;
+            clear_wave();
+            return;
+        }
+        work_block = next;
+        work_row = 0;
+    }
     history_rows = std::min(history_rows+1, unsigned(window));
     recent_noise[next_tail] = input.noise;
     auto &block = storage.block(work_block);
@@ -276,29 +318,18 @@ void Vitals::append(const VitalInput &input) {
         }
     }
     next_tail = (next_tail + 1) % tail;
-    if (++work_row == block_rows) {
-        if (!seal()) {
-            ++history_overruns;
-            clear_wave();
-            return;
-        }
-        work_block = (work_block + 1) % blocks;
-        raw_used -= storage.block(work_block).raw_bits;
-        storage.block(work_block).raw_bits = 0;
-        work_row = 0;
-    }
+    if (++work_row == block_rows)
+        quantize_phase(block);
 }
 
 void Vitals::read_path(unsigned path, float *phase, double *amp, bool tail_only) const {
     std::array<IQSample, window> samples;
     std::array<bool, window> exact;
-    unsigned i = 0, block = (work_block + 1) % blocks, first = work_row;
-    for (unsigned j = 0; j <= blocks - 1; ++j) {
+    unsigned i = 0, block = (work_block + 1) % blocks;
+    for (unsigned j = 0; j < blocks; ++j) {
         const auto &b = storage.block(block);
-        unsigned stop = block == work_block ? work_row : block_rows;
-        if (tail_only && i + stop-first <= window-tail) {
-            i += stop-first;
-            first = 0;
+        if (tail_only && i + block_rows <= window-tail) {
+            i += block_rows;
             block = (block+1) % blocks;
             continue;
         }
@@ -308,10 +339,13 @@ void Vitals::read_path(unsigned path, float *phase, double *amp, bool tail_only)
             unsigned local = path - b.high_first;
             uint32_t at = (b.raw_start + b.raw_offset[local]) % (raw_bytes * 8);
             for (unsigned c = 0; c < 2; ++c) {
-                const unsigned k = get_bits(at, 4);
+                const unsigned k = get_bits(at, 5);
                 int16_t value = int16_t(get_bits(at, 16));
                 for (unsigned t = 0; t < block_rows; ++t) {
-                    if (t) {
+                    int sample = value;
+                    if (k >= 16) {
+                        sample += int(get_bits(at, k - 16));
+                    } else if (t) {
                         unsigned zeros = 0;
                         if (k != 15) {
                             auto look = at;
@@ -323,28 +357,25 @@ void Vitals::read_path(unsigned path, float *phase, double *amp, bool tail_only)
                             value = int16_t(get_bits(at, 16));
                         else
                             value = int16_t(int(value) + unzigzag((zeros << k) | get_bits(at, k)));
+                        sample = value;
                     }
-                    if (t >= first) {
-                        auto &z = samples[start + t - first];
-                        if (c == 0) z.re = value;
-                        else z.im = value;
-                    }
+                    auto &z = samples[start + t];
+                    if (c == 0) z.re = int16_t(sample);
+                    else z.im = int16_t(sample);
                 }
             }
         }
-        for (unsigned t = first; t < stop; ++t, ++i) {
+        for (unsigned t = 0; t < block_rows; ++t, ++i) {
             exact[i] = high;
             if (high) {
                 if (block == work_block)
                     samples[i] = current_high[t][path - b.high_first];
             } else if (!tail_only) {
                 unsigned low = path < b.high_first ? path : path - high_paths;
-                unsigned q = block == work_block ? current_low[t][low] :
-                    uint8_t(b.base[low] + b.width[low] * ((b.phase[t][low/4] >> ((low%4)*2)) & 3));
+                unsigned q = uint8_t(b.base[low] + b.width[low] * ((b.phase[t][low/4] >> ((low%4)*2)) & 3));
                 phase[i] = (q < 128 ? float(q) : float(q) - 256.f) * float(phase_unit);
             }
         }
-        first = 0;
         block = (block + 1) % blocks;
     }
     for (unsigned t = tail_only ? window-tail : 0; t < window; ++t) {
@@ -532,7 +563,7 @@ void Vitals::clear_wave() {
     raw_end = raw_used = 0;
     for (unsigned i = 0; i < blocks; ++i)
         storage.block(i).raw_bits = 0;
-    have_heat = evaluated = false;
+    have_heat = false;
     hr = Track{};
     rr = Track{};
     instantaneous = {};
@@ -558,9 +589,7 @@ void Vitals::update_wave(uint32_t f, const VitalInput *input) {
     if (history_rows < window) {
         instantaneous = {};
         hr_held = rr_held = false;
-    } else if (!evaluated || f - last_eval >= 20) {
-        evaluated = true;
-        last_eval = f;
+    } else if (work_row == block_rows) {
         evaluate(f);
     } else if (rr_held && !rr.fresh(f)) {
         instantaneous = {};

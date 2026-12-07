@@ -23,6 +23,8 @@ typedef struct {
 void hrs_power_reset(HrsEmptyPower *state);
 int hrs_power_update(HrsEmptyPower *state, uint32_t frame, double residual_db,
                      int enabled, int existing_event, HrsPowerEvent *event);
+/* The same 5-second P90-P10 spread as the GUI, with a separate clear limit. */
+int hrs_power_quiet(const HrsEmptyPower *state, double max_spread_db);
 
 #ifdef __cplusplus
 }

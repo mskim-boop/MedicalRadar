@@ -4,8 +4,13 @@
 #include <esp_bt.h>
 #include <esp_partition.h>
 #include <freertos/semphr.h>
+#include <atomic>
 #include <memory>
 #include <new>
+#ifndef HRS_HIL
+#include <nvs.h>
+#include <mbedtls/sha256.h>
+#endif
 #include "../gui_parity/processor.hpp"
 #include "../gui_parity/hil_trace.hpp"
 #include "sensor_profile.h"
@@ -15,11 +20,24 @@ namespace hrs { HilTrace hil_trace{}; }
 extern "C" const uint8_t hil_forward_start[], hil_forward_end[];
 #endif
 
-size_t getArduinoLoopTaskStackSize() { return 10240; }
+size_t getArduinoLoopTaskStackSize() {
+#ifdef HRS_HIL
+    return 10240;
+#else
+    return 8192;
+#endif
+}
 
 namespace {
 using namespace hrs;
 constexpr uart_port_t cliPort = UART_NUM_1, dataPort = UART_NUM_2;
+#ifdef HRS_HIL
+constexpr uart_port_t ingressPort = UART_NUM_0;
+#else
+constexpr uart_port_t ingressPort = dataPort;
+#endif
+constexpr unsigned driverRxBytes = 6144, ingressBytes = 8192, ingressBankBytes = 1024;
+static_assert(ingressBytes % ingressBankBytes == 0, "complete ingress banks");
 constexpr uint8_t magic[8] = {2, 1, 4, 3, 6, 5, 8, 7};
 // Classic ESP32 IRAM data must use aligned, volatile 32-bit accesses.
 IRAM_ATTR static volatile uint32_t historyIram[HistoryStorage::iram_words]{};
@@ -42,9 +60,17 @@ uint32_t boot = 0, sentAt = 0;
 int configIndex = 0;
 bool waiting = false, running = false, uartReady = false;
 bool haveRadarFrame = false;
-int dataRxCapacity = 8192;
 esp_err_t btRelease = ESP_FAIL;
-QueueHandle_t cliEvents, dataEvents;
+QueueHandle_t cliEvents, ingressEvents;
+std::unique_ptr<uint8_t[]> ingress[ingressBytes/ingressBankBytes];
+std::atomic<uint32_t> rxHead{0}, rxTail{0}, rxFifo{0}, rxFull{0}, rxBad{0}, rxPeak{0}, rxStack{0};
+#ifndef HRS_HIL
+std::atomic<bool> rxFlushRequested{false};
+#endif
+uint32_t seenRxOverflow = 0, seenRxBad = 0;
+StaticTask_t rxControl;
+StackType_t rxWords[3072/sizeof(StackType_t)];
+TaskHandle_t rxTask = nullptr;
 Profile profile;
 std::unique_ptr<Processor> monitor;
 spi_flash_mmap_handle_t profileMapping;
@@ -55,10 +81,19 @@ const uint8_t *centeredBase = nullptr;
 size_t centeredSize = 0, hilExpected = 0;
 bool hilActive = false, hilHaveFrame = false;
 uint32_t hilLast = 0, hilGaps = 0, hilBegin = 0, hilStreamRemaining = 0, hilSegment = 0;
-size_t hilRxCapacity = 8192;
+uint32_t hilFreeRemaining = 0;
 uint32_t hilExpectedCrc = 0;
 uint8_t hilHeader[8];
 size_t hilHeaderSize = 0;
+#else
+constexpr const char *fallNamespace = "hrs_alarm", *fallKey = "fall_code";
+uint32_t installedCrc = 0;
+char installedSha[65]{};
+unsigned rawRemaining = 0, rawCount = 0, rawGaps = 0;
+uint32_t rawLast = 0, rawDeadline = 0;
+uint8_t savedFall = fall_normal;
+uint32_t fallStoreAttempt = 0;
+bool fallStoreError = false;
 #endif
 
 // Compact 20-frame ring. Hardware UART is drained on the Arduino core even
@@ -93,7 +128,7 @@ class RadarSpectrumAssistant final : public SpectrumAssistant {
     StaticSemaphore_t semaphoreControl;
     SemaphoreHandle_t available = nullptr;
     StaticTask_t taskControl;
-    static constexpr size_t stackBytes = 7168;
+    static constexpr size_t stackBytes = 6144;
     std::unique_ptr<StackType_t[]> stack;
     TaskHandle_t task = nullptr;
     uint32_t minimum = 0;
@@ -209,19 +244,47 @@ void emit(uint8_t channel, const uint8_t *data, uint16_t size) {
     uint32_t s = seq++;
     const uint8_t header[] = {'R','8','B','R', channel, uint8_t(size), uint8_t(size>>8),
                               uint8_t(s), uint8_t(s>>8), uint8_t(s>>16), uint8_t(s>>24)};
+#ifdef HRS_HIL
+    uart_write_bytes(ingressPort, header, sizeof(header));
+    uart_write_bytes(ingressPort, data, size);
+#else
     Serial.write(header, sizeof(header));
     Serial.write(data, size);
+#endif
 }
 void note(const char *msg) {
     emit(0, reinterpret_cast<const uint8_t *>(msg), strlen(msg));
 }
 void reply(const char *cmd, const char *line, bool ok) {
-    char out[448];
+    char out[520];
     int n = snprintf(out, sizeof(out), "%s\r\n%s\n%s\nmmwDemo:/>\n",
                      cmd, line, ok ? "Done" : "Error -1");
     if (n > 0 && size_t(n) < sizeof(out))
         emit(1, reinterpret_cast<const uint8_t *>(out), uint16_t(n));
 }
+#ifndef HRS_HIL
+void emitRaw(const uint8_t *packet, size_t size) {
+    if (!rawRemaining) return;
+    if (int32_t(millis() - rawDeadline) >= 0) {
+        rawRemaining = 0;
+        note("RAW_CAPTURE_TIMEOUT");
+        return;
+    }
+    const uint32_t frame = u32(packet + 20);
+    if (rawCount && frame - rawLast != 1) ++rawGaps;
+    rawLast = frame;
+    ++rawCount;
+    --rawRemaining;
+    const unsigned wireSize = size + 4;
+    const uint32_t s = seq++, crc = crc32_ieee(packet, size);
+    const uint8_t head[] = {'R','8','B','R',3,uint8_t(wireSize),uint8_t(wireSize>>8),
+                            uint8_t(s),uint8_t(s>>8),uint8_t(s>>16),uint8_t(s>>24)};
+    const uint8_t tail[] = {uint8_t(crc),uint8_t(crc>>8),uint8_t(crc>>16),uint8_t(crc>>24)};
+    Serial.write(head, sizeof(head));
+    Serial.write(packet, size);
+    Serial.write(tail, sizeof(tail));
+}
+#endif
 void loadProfile() {
     // Use the unused SPIFFS slot without changing partition addresses.
     // Its contents are an HRP2 blob, not a mounted filesystem.
@@ -238,6 +301,18 @@ void loadProfile() {
     centeredSize = part->size;
 #endif
     if (load_partition_profile(base, part->size, profile)) {
+#ifndef HRS_HIL
+        installedCrc = u32(base+8);
+        const size_t length = (44 + size_t(u32(base+4)) + 3) & ~size_t(3);
+        unsigned char digest[32];
+        if (length <= part->size && mbedtls_sha256_ret(base, length, digest, 0) == 0) {
+            constexpr char hex[] = "0123456789abcdef";
+            for (unsigned i = 0; i < sizeof(digest); ++i) {
+                installedSha[2*i] = hex[digest[i]>>4];
+                installedSha[2*i+1] = hex[digest[i]&15];
+            }
+        }
+#endif
         monitor.reset(new(std::nothrow) Processor(profile, workspace, history));
         profileState = "PROCESSOR_RESOURCE_ERROR";
         if (monitor && !monitor->initialized()) {
@@ -273,14 +348,14 @@ bool reserveHistory() {
     return true;
 }
 
-void resetInput() {
-    haveRadarFrame = false;
+void resetInput(bool resetSequence = true) {
+    if (resetSequence) haveRadarFrame = false;
     ++streamEpoch;
     if (monitor) monitor->reset_spatial();
 }
-void disconnectStream() {
+void disconnectStream(bool resetSequence = true) {
     pendingSize = 0;
-    resetInput();
+    resetInput(resetSequence);
 }
 void resetRadar() {
     running = false;
@@ -295,13 +370,28 @@ void resetRadar() {
     digitalWrite(21, HIGH);
     delay(30);
     uart_flush_input(cliPort);
-    uart_flush_input(dataPort);
+#ifndef HRS_HIL
+    if (rxTask) {
+        // uart_read_bytes holds the IDF RX mutex even while blocked. A lower
+        // priority task must not contend for it with the dedicated reader.
+        rxFlushRequested.store(true, std::memory_order_release);
+        xTaskNotifyGive(rxTask);
+        const uint32_t started = millis();
+        while (rxFlushRequested.load(std::memory_order_acquire) && millis()-started < 100)
+            delay(1);
+        if (rxFlushRequested.load(std::memory_order_acquire)) note("DATA_FLUSH_TIMEOUT");
+    } else {
+        uart_flush_input(dataPort);
+    }
+#endif
+    rxTail.store(rxHead.load(std::memory_order_acquire), std::memory_order_release);
     boot = millis();
     configIndex = 0;
     cliReplySize = 0;
     waiting = false;
 }
-bool startUart(uart_port_t port, int baud, int tx, int rx, int bytes, QueueHandle_t *events) {
+bool startUart(uart_port_t port, int baud, int tx, int rx, int bytes, QueueHandle_t *events,
+               int txBytes = 0, unsigned eventsCount = 8) {
     uart_config_t cfg{};
     cfg.baud_rate = baud;
     cfg.data_bits = UART_DATA_8_BITS;
@@ -311,20 +401,112 @@ bool startUart(uart_port_t port, int baud, int tx, int rx, int bytes, QueueHandl
     cfg.source_clk = UART_SCLK_APB;
     return uart_param_config(port, &cfg) == ESP_OK &&
            uart_set_pin(port, tx, rx, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE) == ESP_OK &&
-           uart_driver_install(port, bytes, 0, 8, events, 0) == ESP_OK;
+           uart_driver_install(port, bytes, txBytes, eventsCount, events, 0) == ESP_OK;
 }
-void readEvents(uart_port_t port, QueueHandle_t events) {
+
+// Single producer/consumer byte ring. The producer never runs DSP, formats
+// output, takes the FFT lock, or waits for USB TX. Only overflow recovery
+// resets the frame parser, on the consumer side.
+void receiveRadar(void *) {
+    for (;;) {
+#ifndef HRS_HIL
+        if (rxFlushRequested.load(std::memory_order_acquire)) {
+            uart_flush_input(ingressPort);
+            rxFlushRequested.store(false, std::memory_order_release);
+        }
+#endif
+        uart_event_t event;
+        while (xQueueReceive(ingressEvents, &event, 0) == pdTRUE) {
+            if (event.type == UART_FIFO_OVF) rxFifo.store(rxFifo.load() + 1);
+            else if (event.type == UART_BUFFER_FULL) rxFull.store(rxFull.load() + 1);
+            else if (event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR)
+                rxBad.store(rxBad.load() + 1);
+        }
+        const uint32_t head = rxHead.load(std::memory_order_relaxed);
+        const uint32_t used = head - rxTail.load(std::memory_order_acquire);
+        const unsigned pos = head % ingressBytes;
+        const unsigned inBank = pos % ingressBankBytes;
+        const unsigned n = std::min({ingressBytes - used, ingressBankBytes - inBank, 256u});
+        if (!n) {
+            ulTaskNotifyTake(pdTRUE, 1);
+            continue;
+        }
+        const int got = uart_read_bytes(ingressPort, ingress[pos/ingressBankBytes].get()+inBank, n, 1);
+        if (got > 0) {
+            rxHead.store(head + unsigned(got), std::memory_order_release);
+            const uint32_t depth = head + unsigned(got) - rxTail.load(std::memory_order_acquire);
+            if (depth > rxPeak.load()) rxPeak.store(depth);
+            // Walk the stack only at frame-scale intervals, never for every FIFO burst.
+            if ((head ^ (head + unsigned(got))) & 4096)
+                rxStack.store(uxTaskGetStackHighWaterMark(nullptr));
+        }
+    }
+}
+unsigned ingressAvailable() {
+    return rxHead.load(std::memory_order_acquire) - rxTail.load(std::memory_order_relaxed);
+}
+unsigned takeIngress(uint8_t *out, unsigned limit) {
+    const uint32_t tail = rxTail.load(std::memory_order_relaxed);
+    const unsigned n = std::min(limit, ingressAvailable());
+    if (!n) return 0;
+    for (unsigned off = 0; off < n;) {
+        const unsigned pos = (tail+off) % ingressBytes, inBank = pos % ingressBankBytes;
+        const unsigned part = std::min(n-off, ingressBankBytes-inBank);
+        memcpy(out+off, ingress[pos/ingressBankBytes].get()+inBank, part);
+        off += part;
+    }
+    rxTail.store(tail+n, std::memory_order_release);
+    if (rxTask) xTaskNotifyGive(rxTask);
+    return n;
+}
+bool startIngress() {
+    // ESP32's default threshold of 120 leaves 8 bytes (~87 us) before FIFO
+    // overflow. 32 leaves 96 bytes (~1.04 ms) at 921600 baud 8N1.
+    if (uart_set_rx_full_threshold(ingressPort, 32) != ESP_OK ||
+        uart_set_rx_timeout(ingressPort, 2) != ESP_OK) return false;
+    rxTask = xTaskCreateStaticPinnedToCore(receiveRadar, "hrs-uart-rx", sizeof(rxWords), nullptr,
+                                          configMAX_PRIORITIES-2, rxWords, &rxControl, xPortGetCoreID());
+    return rxTask != nullptr;
+}
+bool reserveIngress() {
+    for (unsigned i = 0; i < ingressBytes/ingressBankBytes; ++i) {
+        ingress[i].reset(new(std::nothrow) uint8_t[ingressBankBytes]);
+        if (!ingress[i]) {
+            profileState = "INGRESS_BANK_RESOURCE_ERROR";
+            constexpr auto dram = MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL;
+            resourceStage = i+1;
+            resourceFree = heap_caps_get_free_size(dram);
+            resourceLargest = heap_caps_get_largest_free_block(dram);
+            for (auto &entry : ingress) entry.reset();
+            return false;
+        }
+    }
+    return true;
+}
+void serviceRxFaults() {
+    const uint32_t faults = rxFifo.load() + rxFull.load(), bad = rxBad.load();
+    if (faults != seenRxOverflow) {
+        overflows += faults - seenRxOverflow;
+        seenRxOverflow = faults;
+        // Do not flush intact bytes on a full driver ring. The sync scanner
+        // recovers framing, and the previous TI ID remains for gap detection.
+        disconnectStream(false);
+        note("DATA_OVERFLOW");
+    }
+    if (bad != seenRxBad) {
+        badFrames += bad - seenRxBad;
+        seenRxBad = bad;
+        disconnectStream(false);
+    }
+}
+void readCliEvents() {
     uart_event_t event;
-    while (xQueueReceive(events, &event, 0) == pdTRUE) {
+    while (xQueueReceive(cliEvents, &event, 0) == pdTRUE) {
         if (event.type == UART_FIFO_OVF || event.type == UART_BUFFER_FULL) {
             ++overflows;
-            uart_flush_input(port);
-            xQueueReset(events);
-            if (port == dataPort) disconnectStream();
-            note(port == cliPort ? "CLI_OVERFLOW" : "DATA_OVERFLOW");
-        } else if (port == dataPort && (event.type == UART_FRAME_ERR || event.type == UART_PARITY_ERR)) {
-            ++badFrames;
-            disconnectStream();
+            uart_flush_input(cliPort);
+            xQueueReset(cliEvents);
+            note("CLI_OVERFLOW");
         }
     }
 }
@@ -346,7 +528,7 @@ void autoConfig() {
     cliReplySize = 0;
 }
 void pumpCli() {
-    readEvents(cliPort, cliEvents);
+    readCliEvents();
     uint8_t chunk[128];
     int n;
     while ((n = uart_read_bytes(cliPort, chunk, sizeof(chunk), 0)) > 0) {
@@ -372,11 +554,59 @@ void emitMeasurement(char (&line)[100], int n) {
     n += snprintf(line+n, sizeof(line)-n, "*%08lx\n", (unsigned long)crc);
     emit(2, reinterpret_cast<const uint8_t *>(line), n);
 }
-uint32_t publishScene(const Measurement &m, uint32_t accepted, unsigned depth) {
+#ifndef HRS_HIL
+void loadFall() {
+    nvs_handle_t handle;
+    auto status = nvs_open(fallNamespace, NVS_READONLY, &handle);
+    if (status == ESP_OK) {
+        status = nvs_get_u8(handle, fallKey, &savedFall);
+        nvs_close(handle);
+    }
+    if (status == ESP_ERR_NVS_NOT_FOUND) savedFall = fall_normal;  // First installation.
+    else if (status != ESP_OK || savedFall > fall_cleared_manual) {
+        savedFall = UINT8_MAX;
+        fallStoreError = true;
+        note("FALL_STORE_READ_ERROR assumed latched");
+    }
+    monitor->restore_fall(savedFall == UINT8_MAX ? uint8_t(fall_latched) : savedFall);
+}
+void saveFall(Measurement &m) {
+    if (m.fall_code == savedFall) return;
+    const uint32_t now = millis();
+    if (fallStoreError && !m.fall && now - fallStoreAttempt < 1000) {
+        m.fall_code = fall_latched;
+        monitor->restore_fall(fall_latched);
+        return;
+    }
+    fallStoreAttempt = now;
+    // Recover an unknown store as latched before allowing any clear to be published.
+    const uint8_t value = savedFall == UINT8_MAX ? uint8_t(fall_latched) : m.fall_code;
+    nvs_handle_t handle;
+    auto status = nvs_open(fallNamespace, NVS_READWRITE, &handle);
+    if (status == ESP_OK) {
+        status = nvs_set_u8(handle, fallKey, value);
+        if (status == ESP_OK) status = nvs_commit(handle);
+        nvs_close(handle);
+    }
+    if (status == ESP_OK) savedFall = value;
+    else if (!fallStoreError) note("FALL_STORE_WRITE_ERROR kept latched");
+    fallStoreError = status != ESP_OK;
+    if (fallStoreError || m.fall_code != value) {
+        m.fall_code = fall_latched;
+        monitor->restore_fall(fall_latched);
+    }
+}
+#endif
+uint32_t publishScene(const Measurement &m, const FloorReading &floor, uint32_t accepted, unsigned depth) {
     char line[100];
     const uint32_t elapsed = micros()-accepted;
-    emitMeasurement(line, snprintf(line, sizeof(line), "BP2,%lu,%d,%d,%lu,%u", (unsigned long)m.frame,
-                                   m.presence, m.fall, (unsigned long)elapsed, depth));
+    emitMeasurement(line, snprintf(line, sizeof(line), "BP2,%lu,%d,%d,%lu,%u,%u,%u,%d,%d,%d,%d,%d,%u,%u,%u", (unsigned long)m.frame,
+                                   m.presence, m.fall, (unsigned long)elapsed, depth,
+                                   unsigned(m.fall_code == fall_latched),
+                                   m.fall_code >= fall_cleared_presence ? unsigned(m.fall_code - 1) : 0u,
+                                   int(floor.raw_cdb), int(floor.spread_cdb), int(floor.shape_bp), int(floor.excess_bp),
+                                   int(floor.hot_cells), unsigned(floor.low_points), unsigned(floor.below_points),
+                                   unsigned(floor.standing)));
     return elapsed;
 }
 void publishVitals(const Measurement &m, uint32_t elapsed, bool dropped) {
@@ -439,13 +669,14 @@ void frame(const uint8_t *packet, size_t bytes) {
     const bool haveSlot = xQueueReceive(freeSlots, &i, 0) == pdTRUE;
     DspSlot *slot = haveSlot ? &getSlot(i) : nullptr;
     Measurement discarded;
+    FloorReading floor;
     auto &measurement = slot ? slot->measurement : discarded;
 #ifdef HRS_HIL
     hil_trace.spatial = 0;
 #endif
-    if (!monitor->decode_spatial(packet, bytes, measurement, slot ? &slot->input : nullptr)) {
+    if (!monitor->decode_spatial(packet, bytes, measurement, slot ? &slot->input : nullptr, &floor)) {
         ++badFrames;
-        resetInput();
+        resetInput(false);
         if (haveSlot) xQueueSend(freeSlots, &i, 0);
 #ifdef HRS_HIL
         if (hilActive) note("HIL_ERROR invalid TI packet");
@@ -454,7 +685,6 @@ void frame(const uint8_t *packet, size_t bytes) {
 #endif
         return;
     }
-#ifndef HRS_HIL
     const uint32_t f = measurement.frame;
     if (haveRadarFrame && f-lastRadarFrame != 1) {
         ++frameGaps;
@@ -465,8 +695,10 @@ void frame(const uint8_t *packet, size_t bytes) {
     }
     lastRadarFrame = f;
     haveRadarFrame = true;
+#ifndef HRS_HIL
+    saveFall(measurement);
 #endif
-    const uint32_t front = publishScene(measurement, captureStart, queued+unsigned(haveSlot));
+    const uint32_t front = publishScene(measurement, floor, captureStart, queued+unsigned(haveSlot));
     worstFrontUs = std::max(worstFrontUs, front);
     if (!slot) {
         ++queueDrops;
@@ -503,13 +735,18 @@ void finalizePending() {
         unsigned bytes = u32(pending+pos+12);
         if (bytes < 40 || bytes > sizeof(pending)) {
             ++badFrames;
-            resetInput();
+            resetInput(false);
             note("RADAR_BAD_LENGTH");
             ++pos;
             continue;
         }
         if (pendingSize-pos < bytes) break;
         frame(pending+pos, bytes);
+#ifdef HRS_HIL
+        if (hilFreeRemaining) --hilFreeRemaining;
+#else
+        emitRaw(pending+pos, bytes);
+#endif
         pos += bytes;
     }
     if (pos) {
@@ -518,11 +755,10 @@ void finalizePending() {
     }
 }
 void pumpData() {
-    readEvents(dataPort, dataEvents);
     for (unsigned i = 0; i < 4; ++i) {
-        int n = uart_read_bytes(dataPort, pending+pendingSize, sizeof(pending)-pendingSize, 0);
-        if (n <= 0) break;
-        pendingSize += size_t(n);
+        unsigned n = takeIngress(pending+pendingSize, sizeof(pending)-pendingSize);
+        if (!n) break;
+        pendingSize += n;
         finalizePending();
     }
 }
@@ -549,8 +785,10 @@ void commandLine(const char *s) {
         }
         profile = next;
         resetInput();
+        monitor->restore_fall(fall_normal);  // Explicit HIL fixture reset, never a production reset.
         resetWorkerMetrics = true;
         pendingSize = hilExpected = hilHeaderSize = hilStreamRemaining = hilSegment = hilGaps = overflows = badFrames = worstUs = frames = 0;
+        hilFreeRemaining = frameGaps = 0;
         queueDrops = queuePeak = worstFrontUs = historyPeak = historyOverruns = 0;
         hilHaveFrame = false;
         hilActive = true;
@@ -586,7 +824,21 @@ void commandLine(const char *s) {
         hilStreamRemaining = count;
         hilSegment = segment;
         char result[40];
-        snprintf(result, sizeof(result), "HIL_RX,%u", unsigned(hilRxCapacity));
+        snprintf(result, sizeof(result), "HIL_RX,%u", driverRxBytes);
+        note(result);
+        return;
+    }
+    if (hilActive && !strncmp(s, "HIL FREE ", 9)) {
+        char *end = nullptr;
+        const unsigned long count = strtoul(s+9, &end, 10);
+        if (*end || count < 1 || count > 100000) {
+            note("HIL_ERROR invalid free-running frame count");
+            return;
+        }
+        pendingSize = 0;
+        hilFreeRemaining = count;
+        char result[40];
+        snprintf(result, sizeof(result), "HIL_RXF,%u", driverRxBytes);
         note(result);
         return;
     }
@@ -596,23 +848,65 @@ void commandLine(const char *s) {
     } else if (!strcmp(s, "RESET_RUN") && uartReady) {
         resetRadar();
         note("VENDOR_RUN_RESET");
+#ifndef HRS_HIL
+    } else if (!strcmp(s, "C:installationStatus")) {
+        char info[414];
+        const auto &b = profile.bounds;
+        snprintf(info, sizeof(info),
+                 "{\"configured\":%s,\"height\":%.9g,\"left\":%.9g,\"right\":%.9g,\"front\":%.9g,\"back\":%.9g,"
+                 "\"margin\":%.9g,\"bed_height\":%.9g,\"hrp_crc\":\"%08lx\",\"hrp_sha\":\"%s\",\"profile_sha\":\"%s\"}",
+                 installedSha[0] ? "true" : "false", profile.origin[2], b[0], b[1], b[2], b[3], b[4], b[5],
+                 (unsigned long)installedCrc, installedSha, SENSOR_PROFILE_SHA256);
+        reply("installationStatus", info, true);
+    } else if (!strncmp(s, "C:CAPTURE_RAW ", 14)) {
+        char *end = nullptr;
+        unsigned long n = strtoul(s+14, &end, 10);
+        if (end == s+14 || *end || n > 1200 || (n && (!rxTask || !running || rawRemaining))) {
+            reply(s+2, "RAW_CAPTURE_UNAVAILABLE", false);
+        } else {
+            if (n) {
+                rawCount = rawGaps = 0;
+                rawDeadline = millis() + uint32_t(n)*100 + 5000;
+            }
+            rawRemaining = unsigned(n);
+            char info[78];
+            snprintf(info, sizeof(info), "raw_count=%u raw_gaps=%u raw_pending=%u", rawCount, rawGaps, rawRemaining);
+            reply(s+2, info, true);
+        }
+    } else if (!strcmp(s, "C:FALL_ACK")) {
+        if (!pipelineReady || !monitor) {
+            reply("FALL_ACK", "NOT_READY", false);
+        } else if (monitor->fall_code() != fall_latched) {
+            reply("FALL_ACK", "NOT_LATCHED", true);
+        } else {
+            Measurement ack{};
+            ack.fall_code = fall_cleared_manual;
+            saveFall(ack);
+            if (ack.fall_code == fall_cleared_manual) {
+                monitor->restore_fall(fall_cleared_manual);
+                reply("FALL_ACK", "CLEARED", true);
+            } else reply("FALL_ACK", "STORE_FAILED", false);
+        }
+#endif
     } else if (!strcmp(s, "C:profileStatus") || !strcmp(s, "C:emptyStatus") ||
                !strcmp(s, "C:patientMonitorStatus")) {
-        char info[370];
+        char info[456];
         constexpr auto dram = MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL;
         snprintf(info, sizeof(info),
                  "HRS_GUI2 state=%s radar=%s frames=%lu bad=%lu overflow=%lu history_overrun=%lu history_peak=%lu "
-                 "max_us=%lu dram_free=%u dram_min=%u largest=%u stack_free=%u bt_release=%d gaps=%lu data_rx=%d "
-                 "front_us=%lu queue_peak=%lu queue_drop=%lu worker_stack=%lu wire=2 queue_depth=%lu queue_capacity=%u helper_stack=%lu",
+                 "max_us=%lu dram_free=%u dram_min=%u largest=%u stack_free=%u bt_release=%d gaps=%lu data_rx=%u "
+                 "front_us=%lu queue_peak=%lu queue_drop=%lu worker_stack=%lu wire=6 queue_depth=%lu queue_capacity=%u helper_stack=%lu "
+                 "rx_fifo=%u rx_full=%u rx_peak=%u rx_stack=%u rx_ring=%u",
                  profileState, running ? "RUN" : "WAIT", (unsigned long)frames, (unsigned long)badFrames,
                  (unsigned long)overflows, (unsigned long)historyOverruns,
                  (unsigned long)historyPeak, (unsigned long)worstUs, unsigned(heap_caps_get_free_size(dram)),
                  unsigned(heap_caps_get_minimum_free_size(dram)),
                  unsigned(heap_caps_get_largest_free_block(dram)),
                  unsigned(uxTaskGetStackHighWaterMark(nullptr)), int(btRelease),
-                 (unsigned long)frameGaps, dataRxCapacity,
+                 (unsigned long)frameGaps, driverRxBytes,
                  (unsigned long)worstFrontUs, (unsigned long)queuePeak, (unsigned long)queueDrops,
-                 (unsigned long)workerStack, (unsigned long)queued, slotCount, (unsigned long)helperStack);
+                 (unsigned long)workerStack, (unsigned long)queued, slotCount, (unsigned long)helperStack,
+                 unsigned(rxFifo.load()), unsigned(rxFull.load()), unsigned(rxPeak.load()), unsigned(rxStack.load()), ingressBytes);
         reply(s+2, info, true);
     } else if (*s) {
         reply("unsupported", "PROVISION_HRP2_OFFLINE", false);
@@ -625,32 +919,47 @@ void setup() {
     // this product never initializes Bluetooth. Release before allocating.
     btRelease = esp_bt_mem_release(ESP_BT_MODE_BTDM);
 #ifdef HRS_HIL
-    hilRxCapacity = 8192;
-    Serial.setRxBufferSize(hilRxCapacity);
+    if (!startUart(ingressPort, 921600, 1, 3, driverRxBytes, &ingressEvents, 1024, 32)) return;
+    note("HIL_BOOT");
 #else
     Serial.setRxBufferSize(512);
-#endif
     Serial.setTxBufferSize(1024);
     Serial.begin(921600);
-#ifdef HRS_HIL
-    note("HIL_BOOT");
 #endif
     const bool spectrumMemory = workspace.reserve() && spectrumAssistant.reserve();
     if (spectrumMemory) loadProfile();
     else profileState = "SPECTRUM_MEMORY_ERROR";
 #ifndef HRS_HIL
-    // A dedicated input core drains this ring while DSP is busy.
+    if (monitor) loadFall();
     uartReady = startUart(cliPort, 115200, 10, 9, 1024, &cliEvents) &&
-                startUart(dataPort, 921600, UART_PIN_NO_CHANGE, 18, dataRxCapacity, &dataEvents);
+                startUart(ingressPort, 921600, UART_PIN_NO_CHANGE, 18, driverRxBytes, &ingressEvents, 0, 32);
 #endif
     // Reserve large workspaces and UART rings, then the queue and segmented history.
     delay(20); // Let the SDK finish releasing transient startup allocations.
-    if (monitor && reserveHistory()) {
+    // Place the larger history banks first. Small RX banks can use fragmented
+    // 1 KiB regions that cannot hold a 2.3 KiB history block.
+    if (monitor && reserveHistory() && reserveIngress()) {
         pipelineReady = startPipeline();
     }
 #ifdef HRS_HIL
+    if (pipelineReady && !startIngress()) {
+        profileState = "INGRESS_TASK_ERROR";
+        pipelineReady = false;
+    }
     note(pipelineReady ? "HRS_HIL2" : profileState);
+    if (!pipelineReady) {
+        char reason[104];
+        snprintf(reason, sizeof(reason), "HIL_RESOURCE stage=%u free=%u largest=%u",
+                 resourceStage, resourceFree, resourceLargest);
+        note(reason);
+    }
 #else
+    // A new installation can be learned even before a usable HRP2 exists.
+    const bool canCapture = pipelineReady || (!monitor && uartReady && reserveIngress());
+    if (uartReady && canCapture && !startIngress()) {
+        profileState = "INGRESS_TASK_ERROR";
+        uartReady = false;
+    }
     note(!uartReady ? "UART_INIT_FAILED" : pipelineReady ?
          "HRS_GUI2_READY BP2 BV2" : "HRS_GUI2_NO_MEASUREMENTS");
     if (uartReady) resetRadar();
@@ -658,13 +967,19 @@ void setup() {
 }
 
 void loop() {
+    serviceRxFaults();
     drainResults();
-    while (Serial.available()) {
 #ifdef HRS_HIL
+    if (hilFreeRemaining) {
+        pumpData();
+        drainResults();
+        delay(1);
+        return;
+    }
+    while (ingressAvailable()) {
         if (hilStreamRemaining) {
             if (!hilExpected) {
-                auto n = std::min(size_t(Serial.available()), sizeof(hilHeader)-hilHeaderSize);
-                hilHeaderSize += Serial.readBytes(hilHeader+hilHeaderSize, n);
+                hilHeaderSize += takeIngress(hilHeader+hilHeaderSize, sizeof(hilHeader)-hilHeaderSize);
                 if (hilHeaderSize == sizeof(hilHeader)) {
                     hilHeaderSize = 0;
                     hilExpected = u32(hilHeader);
@@ -676,8 +991,7 @@ void loop() {
                     }
                 }
             } else {
-                auto n = std::min(size_t(Serial.available()), hilExpected-pendingSize);
-                pendingSize += Serial.readBytes(pending+pendingSize, n);
+                pendingSize += takeIngress(pending+pendingSize, hilExpected-pendingSize);
                 if (pendingSize == hilExpected) {
                     if (crc32_ieee(pending, pendingSize) == hilExpectedCrc) {
                         char received[36];
@@ -696,21 +1010,28 @@ void loop() {
             continue;
         }
         if (hilExpected) {
-            auto count = std::min(size_t(Serial.available()), hilExpected-pendingSize);
-            pendingSize += Serial.readBytes(pending+pendingSize, count);
+            pendingSize += takeIngress(pending+pendingSize, hilExpected-pendingSize);
             if (pendingSize == hilExpected) {
                 frame(pending, pendingSize);
                 hilExpected = pendingSize = 0;
             }
             continue;
         }
-#endif
+        uint8_t incoming;
+        if (!takeIngress(&incoming, 1)) break;
+        const char c = char(incoming);
+#else
+    while (Serial.available()) {
         const char c = char(Serial.read());
+#endif
         if (c == '\r') continue;
         if (c == '\n') {
             command[commandSize] = 0;
             commandLine(command);
             commandSize = 0;
+#ifdef HRS_HIL
+            if (hilFreeRemaining) break;
+#endif
         } else if (commandSize < sizeof(command)-1) {
             command[commandSize++] = c;
         } else {
@@ -731,7 +1052,7 @@ void loop() {
 #endif
     if (uartReady) {
         pumpCli();
-        pumpData();
+        if (rxTask) pumpData();
         autoConfig();
     }
     drainResults();

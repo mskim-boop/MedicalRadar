@@ -1,4 +1,8 @@
-"""Read HRS_GUI2 onboard measurements as JSONL. Type 'status' to query the device."""
+"""Read HRS_GUI2 onboard measurements as JSONL, including v6 manual fall acknowledgement.
+
+Legacy BM1/BP2 report a null fall_state. Type 'status' to query the device.
+Type 'FALL_ACK' only after verifying the person's safety.
+"""
 import argparse
 import json
 import queue
@@ -37,7 +41,7 @@ def find_port(device):
 
 
 class Monitor:
-    def __init__(self, link, stdout, stderr, *, clock=time.monotonic, scene_events=False):
+    def __init__(self, link, stdout, stderr, *, clock=time.monotonic, scene_events=False, installation_mode=False):
         self.link = link
         self.stdout = stdout
         self.stderr = stderr
@@ -45,6 +49,7 @@ class Monitor:
         self.last_scene = None
         self.warned = False
         self.scene_events = scene_events
+        self.installation_mode = installation_mode
         self.merger = FrameMerger()
 
     def log(self, message):
@@ -67,12 +72,18 @@ class Monitor:
         if not match:
             raise ProfileNotReady("Cannot stream without an HRS_GUI2 profile status")
         state = match[1]
-        if state != "READY":
+        if state != "READY" and not (self.installation_mode and state in ("NEEDS_PROFILE", "PROFILE_INVALID")):
             raise ProfileNotReady(f"Cannot stream in HRS_GUI2 state={state}. "
                                   "Provision the site HRP2 calibration offline with server/provision_profile.py.")
 
     def start(self):
         self.check_status()
+        if self.installation_mode:
+            try:
+                info = json.loads(command(self.link, "installationStatus", timeout=1.5))
+                self.log("INSTALLATION_JSON " + json.dumps(info, allow_nan=False))
+            except (RuntimeError, TimeoutError, ValueError):
+                self.log("Installation setup is unavailable in the connected firmware.")
         self.last_scene = self.clock()
 
     def output(self, row):
@@ -114,11 +125,20 @@ class Monitor:
     def handle_command(self, line):
         if line == "status":
             self.check_status()
+        elif line.upper() == "FALL_ACK":
+            try:
+                result = command(self.link, "FALL_ACK").decode("ascii")
+                if result not in ("CLEARED", "NOT_LATCHED"):
+                    raise ValueError("unexpected firmware acknowledgement")
+                ack = {"ok": True, "result": result}
+            except (RuntimeError, TimeoutError, ValueError, OSError) as error:
+                ack = {"ok": False, "result": str(error)}
+            self.log("FALL_ACK_JSON " + json.dumps(ack, allow_nan=False))
         elif line.split(maxsplit=1)[:1] == ["empty"]:
             self.log("Empty-room calibration is provisioned offline as HRP2. "
                      "Use server/provision_profile.py. No command was sent to the device.")
         elif line:
-            self.log("Use status to query this firmware.")
+            self.log("Use status to query, or FALL_ACK after verifying the person's safety.")
 
 
 def read_commands(pending):
@@ -126,10 +146,10 @@ def read_commands(pending):
         pending.put(line.strip())
 
 
-def monitor(port, *, scene_events=False):
+def monitor(port, *, scene_events=False, installation_mode=False):
     link = Link(port, exclusive=True)
     try:
-        session = Monitor(link, sys.stdout, sys.stderr, scene_events=scene_events)
+        session = Monitor(link, sys.stdout, sys.stderr, scene_events=scene_events, installation_mode=installation_mode)
         session.start()
         pending = queue.Queue(maxsize=4)
         threading.Thread(target=read_commands, args=(pending,), daemon=True).start()
@@ -139,6 +159,8 @@ def monitor(port, *, scene_events=False):
                 line = pending.get_nowait()
             except queue.Empty:
                 continue
+            if line == "exit":
+                break
             try:
                 session.handle_command(line)
             except ProfileNotReady:
@@ -156,9 +178,11 @@ def main(argv=None):
     connection.add_argument("--device", help="HRS USB serial number")
     args_group = parser.add_argument_group("dashboard feed")
     args_group.add_argument("--scene-events", action="store_true", help="put immediate scene events on stderr")
+    args_group.add_argument("--installation-mode", action="store_true", help="report geometry and allow commissioning")
     args = parser.parse_args(argv)
     try:
-        monitor(args.port if args.port else find_port(args.device), scene_events=args.scene_events)
+        monitor(args.port if args.port else find_port(args.device), scene_events=args.scene_events,
+                installation_mode=args.installation_mode)
     except KeyboardInterrupt:
         return 0
     except (RuntimeError, OSError) as error:

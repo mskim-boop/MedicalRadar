@@ -37,6 +37,16 @@ static int turns(const double *values) {
     return rising && falling && spread(values, 6) >= 0.125;
 }
 
+int hrs_power_quiet(const HrsEmptyPower *s, double max_spread_db) {
+    if (s->count < SAMPLE_COUNT) return 0;
+    unsigned start = (s->next + HISTORY - SAMPLE_COUNT) % HISTORY;
+    if (s->frames[(s->next + HISTORY - 1) % HISTORY] - s->frames[start] != HOLD) return 0;
+    double values[SAMPLE_COUNT];
+    for (unsigned i = 0; i < SAMPLE_COUNT; ++i)
+        values[i] = s->power[(start + i) % HISTORY];
+    return spread(values, SAMPLE_COUNT) < max_spread_db;
+}
+
 int hrs_power_update(HrsEmptyPower *s, uint32_t frame, double db,
                      int enabled, int existing_event, HrsPowerEvent *event) {
     if (!enabled) {

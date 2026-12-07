@@ -55,8 +55,46 @@ struct Profile {
     ProfileArray<MaskKey> masked;
 };
 bool load_profile(const uint8_t *, size_t, Profile &);
+struct FloorReading {
+    int16_t raw_cdb = -1, spread_cdb = -1;
+    bool monitor_empty = false;
+    int16_t shape_bp = -1, excess_bp = -1, hot_cells = -1;
+    uint16_t low_points = 0, below_points = 0;
+    bool standing = false;
+    bool quiet_5s = false; // Full-resolution spread is strictly below the GUI limit.
+};
+// Evaluate the same raw floor signal as the GUI, independently of its event
+// enable gate. The raw number and all point/shape fields remain diagnostics.
+struct FloorTrace {
+    static constexpr double quiet_limit_db = .25;
+    double db[11]{};
+    uint8_t next = 0, count = 0;
+    void reset() { next = count = 0; }
+    FloorReading add(double raw_db);
+};
 struct SpatialResult {
     int presence = -1, fall = 0;
+    uint8_t fall_code = 0;
+    FloorReading floor;
+};
+enum FallCode : uint8_t { fall_normal = 0, fall_latched = 1, fall_cleared_presence = 2,
+                         fall_cleared_floor = 3, fall_cleared_departure_legacy = 4,
+                         fall_cleared_manual = 5 };
+// Code survives stream resets. Evidence must be collected again after any unknown/gap.
+struct FallLatch {
+    uint8_t code = fall_normal, quiet_maps = 0;
+    void break_evidence() { quiet_maps = 0; }
+    void restore(uint8_t saved) { code = saved; break_evidence(); }
+    uint8_t update(bool event, int presence, const FloorReading &floor, bool map_updated) {
+        if (event) { restore(fall_latched); return code; }
+        if (code != fall_latched) return code;
+        if (presence == 1) restore(fall_cleared_presence); // Wait only for the GUI's own occupancy confirmation.
+        else if (map_updated) {
+            if (!floor.quiet_5s) break_evidence();
+            else if (++quiet_maps == 5) restore(fall_cleared_floor); // Two seconds from first quiet window to last.
+        }
+        return code;
+    }
 };
 class Spatial {
     const Profile &p;
@@ -70,6 +108,7 @@ class Spatial {
     bool started = false;
     uint32_t last = 0, start = 0, height_since = 0, last_height = 0, anchor_frame = 0, local_frame = 0;
     double margin = 0, floor_power = 0;
+    int16_t floor_shape_bp = -1, floor_excess_bp = -1, floor_hot_cells = -1;
     std::array<std::array<IQSample, bins * antennas>, 4> beam_history;
     struct Covariance {
         std::array<float, 40> corr;
@@ -86,17 +125,22 @@ class Spatial {
     std::unique_ptr<RaisedScratch[]> raised;
     unsigned support_count = 0, support_slot = 0;
     HrsEmptyPower alarm{};
+    FloorTrace floor_trace{};
+    FallLatch fall_latch{};
     bool bed_motion() const;
     void classify(const IQ &);
     void accumulate_map(const IQ &);
     bool compute_local(uint32_t);
     bool select_echo(uint32_t, bool);
     bool standing(const uint8_t *, size_t) const;
+    void floor_points(const uint8_t *, size_t, FloorReading &) const;
 
   public:
     explicit Spatial(const Profile &);
     bool initialized() const { return p.raised.size == 0 || bool(raised); }
     SpatialResult step(uint32_t, const IQ *, const uint8_t *, size_t);
+    void restore_fall(uint8_t code) { fall_latch.restore(code); }
+    uint8_t fall_code() const { return fall_latch.code; }
     void break_stream();
 };
 struct Peak {
@@ -159,7 +203,8 @@ class SpectrumAssistant {
 struct HistoryStorage {
     static constexpr unsigned paths = 33 * antennas, block_rows = 20, high_rows = 8;
     static constexpr unsigned high_paths = high_rows * antennas, low_paths = paths - high_paths;
-    static constexpr unsigned blocks = window / block_rows + 1, low_bytes = (low_paths + 3) / 4;
+    static_assert(window % block_rows == 0, "evaluation must only read complete blocks");
+    static constexpr unsigned blocks = window / block_rows, low_bytes = (low_paths + 3) / 4;
     static constexpr unsigned raw_bytes = 81920;
     // Rebalance 8 KiB into spare instruction-RAM space to accommodate the
     // two spectral contexts while keeping the same total history capacity.
@@ -168,7 +213,7 @@ struct HistoryStorage {
     // regions. Large total free heap does not imply three large free blocks.
     static constexpr unsigned bank_blocks = 1, banks = blocks / bank_blocks;
     static_assert(blocks % bank_blocks == 0, "complete history banks");
-    static_assert(high_paths * 2 * (4 + block_rows*16) <= UINT16_MAX, "Rice bit-offset capacity");
+    static_assert(high_paths * 2 * (5 + block_rows*16) <= UINT16_MAX, "I/Q bit-offset capacity");
     struct Block {
         std::array<std::array<uint8_t, low_bytes>, block_rows> phase;
         std::array<uint8_t, low_paths> base, width;
@@ -208,8 +253,8 @@ class Vitals {
     unsigned history_rows = 0, next_tail = 0;
     unsigned work_row = 0, work_block = 0;
     uint32_t raw_end = 0, raw_used = 0, peak_raw = 0, history_overruns = 0;
-    bool have_heat = false, evaluated = false, occupied = false, have_last = false;
-    uint32_t last_heat = 0, last_eval = 0, last = 0, since = 0, second = UINT32_MAX;
+    bool have_heat = false, occupied = false, have_last = false;
+    uint32_t last_heat = 0, last = 0, since = 0, second = UINT32_MAX;
     Track hr, rr;
     Rates instantaneous, displayed;
     bool hr_held = false, rr_held = false;
@@ -221,6 +266,7 @@ class Vitals {
     unsigned minute_count = 0, minute_next = 0;
     void append(const VitalInput &);
     bool seal();
+    void quantize_phase(HistoryStorage::Block &);
     void put_bits(uint32_t &at, uint32_t value, unsigned n);
     uint32_t get_bits(uint32_t &at, unsigned n) const;
     void read_path(unsigned path, float *phase, double *amp, bool tail_only = false) const;

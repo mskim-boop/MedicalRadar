@@ -19,7 +19,7 @@ void rate(double v) {
     if (std::isfinite(v))
         std::cout << v;
 }
-void replay(std::istream &raw, const Profile &profile, bool wire) {
+void replay(std::istream &raw, const Profile &profile, bool wire, bool fall_trace) {
     const uint8_t magic[] = {2, 1, 4, 3, 6, 5, 8, 7};
     SpectrumFft fft;
     SpectrumWorkspace workspace(fft);
@@ -30,7 +30,10 @@ void replay(std::istream &raw, const Profile &profile, bool wire) {
     for (unsigned i = 0; i < history.banks; ++i)
         history.bank[i] = blocks.get() + i*history.bank_blocks;
     auto monitor = std::make_unique<Processor>(profile, workspace, history);
-    if (!wire) std::cout << "frame,heart_mean_bpm,respiration_mean_per_min,presence,fall_event\n"
+    if (fall_trace) std::cout << "frame,presence,fall_event,fall_state,fall_clear_reason,floor_raw_cdb,floor_spread_cdb,"
+                                "floor_monitor_empty,floor_shape_bp,floor_excess_bp,floor_hot_cells,"
+                                "floor_low_points,floor_below_points,floor_standing\n";
+    else if (!wire) std::cout << "frame,heart_mean_bpm,respiration_mean_per_min,presence,fall_event\n"
               << std::setprecision(17);
     size_t frames = 0;
     std::vector<uint8_t> pending;
@@ -55,9 +58,18 @@ void replay(std::istream &raw, const Profile &profile, bool wire) {
             if (pending.end() - head < total)
                 break;
             Measurement m{};
-            if (!monitor->process_packet(&*head, total, m))
+            FloorReading floor;
+            if (!(fall_trace ? monitor->decode_spatial(&*head, total, m, nullptr, &floor) :
+                              monitor->process_packet(&*head, total, m)))
                 throw std::runtime_error("invalid TLV in frame " + std::to_string(u32(&head[20])));
-            if (wire) {
+            if (fall_trace) {
+                std::cout << m.frame << ',' << m.presence << ',' << m.fall << ','
+                          << (m.fall_code == fall_latched) << ','
+                          << (m.fall_code >= fall_cleared_presence ? m.fall_code - 1 : 0) << ','
+                          << floor.raw_cdb << ',' << floor.spread_cdb << ',' << floor.monitor_empty << ','
+                          << floor.shape_bp << ',' << floor.excess_bp << ',' << floor.hot_cells << ','
+                          << floor.low_points << ',' << floor.below_points << ',' << floor.standing << '\n';
+            } else if (wire) {
                 std::cout << m.frame << ',' << wire_rate(m.rates.heart) << ','
                           << wire_rate(m.rates.breath) << ',' << m.presence << ',' << m.fall << '\n';
             } else {
@@ -80,7 +92,7 @@ void replay(std::istream &raw, const Profile &profile, bool wire) {
         throw std::runtime_error("UART file read error");
     if (!frames)
         throw std::runtime_error("empty UART stream");
-    if (wire)
+    if (wire && !fall_trace)
         std::cerr << "peak_exact_iq_bytes=" << monitor->peak_history_bytes()
                   << " history_overruns=" << monitor->history_overflow_count() << '\n';
     if (monitor->history_overflow_count())
@@ -92,9 +104,11 @@ int wmain(int argc, wchar_t **argv) try {
 #else
 int main(int argc, char **argv) try {
 #endif
-    const bool wire = argc == 4 && std::filesystem::path(argv[3]).string() == "--wire";
-    if (argc != 3 && !wire) {
-        std::cerr << "usage: hrs-gui-parity PROFILE.bin UART.bin [--wire]\n";
+    const auto mode = argc == 4 ? std::filesystem::path(argv[3]).string() : "";
+    const bool fall_trace = mode == "--fall-state" || mode == "--fall-state-hgp2";
+    const bool wire = mode == "--wire" || mode == "--fall-state";
+    if (argc != 3 && !wire && !fall_trace) {
+        std::cerr << "usage: hrs-gui-parity PROFILE.bin UART.bin [--wire|--fall-state|--fall-state-hgp2]\n";
         return 2;
     }
     std::ifstream profile(std::filesystem::path(argv[1]), std::ios::binary);
@@ -106,7 +120,7 @@ int main(int argc, char **argv) try {
     auto load = wire ? load_partition_profile : load_profile;
     if (!load(profile_bytes.data(), profile_bytes.size(), install))
         throw std::runtime_error("invalid HGP2 profile");
-    replay(raw, install, wire);
+    replay(raw, install, wire, fall_trace);
     return std::cout.good() ? 0 : 1;
 } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

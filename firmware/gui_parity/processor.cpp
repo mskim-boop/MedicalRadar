@@ -104,7 +104,8 @@ int wire_rate(double value) {
     return lower + (rest > .5 || (rest == .5 && (lower & 1)));
 }
 
-bool Processor::decode_spatial(const uint8_t *packet, size_t size, Measurement &out, VitalInput *input) {
+bool Processor::decode_spatial(const uint8_t *packet, size_t size, Measurement &out, VitalInput *input,
+                               FloorReading *floor) {
     const uint8_t magic[] = {2, 1, 4, 3, 6, 5, 8, 7};
     if (!initialized() || !packet || size < 40 || size > max_packet || std::memcmp(packet, magic, 8) ||
         u32(packet + 12) != size)
@@ -148,7 +149,8 @@ bool Processor::decode_spatial(const uint8_t *packet, size_t size, Measurement &
     HRS_TIME_START(spatial);
     auto state = spatial->step(frame, heat ? &iq : nullptr, points, count);
     HRS_TIME_STOP(spatial);
-    out = {frame, state.presence, state.fall, {}};
+    out = {frame, state.presence, state.fall, state.fall_code, {}};
+    if (floor) *floor = state.floor;
     if (state.presence == 1 && input) Vitals::prepare(iq, *input);
     return true;
 }

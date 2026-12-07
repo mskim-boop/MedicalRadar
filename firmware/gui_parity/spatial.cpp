@@ -107,6 +107,8 @@ void Spatial::accumulate_map(const IQ &iq) {
         }
         cov.dc *= 1.f/(5*antennas*antennas);
     }
+    float raw_sq = 0, background_sq = 0, dot = 0, excess = 0;
+    unsigned hot = 0;
     for (int d = 0; d < dir; ++d) {
         // Reuse one flash-cache line group for all distance rows. A
         // range-major walk repeatedly loaded the 80 KiB kernel on ESP32.
@@ -128,6 +130,12 @@ void Spatial::accumulate_map(const IQ &iq) {
             const float raw_power = std::max(0.f, (v0+v1)+(v2+v3));
             if (floor_cell) {
                 cov.floor_sum += raw_power;
+                const float baseline = p.baseline[cell];
+                raw_sq += raw_power * raw_power;
+                background_sq += baseline * baseline;
+                dot += raw_power * baseline;
+                const float above = raw_power - 4.f * std::max(baseline, p.baseline_median);
+                if (above > 0) { excess += above; ++hot; }
                 ++cov.floor_at;
             }
             if (cov.full) {
@@ -144,6 +152,14 @@ void Spatial::accumulate_map(const IQ &iq) {
     floor_power = 0;
     for (unsigned i = 0; i < active_count; ++i)
         floor_power += covariance[active[i]].floor_sum;
+    floor_shape_bp = floor_excess_bp = floor_hot_cells = -1;
+    if (raw_sq > 0 && background_sq > 0 && floor_power > 0 && std::isfinite(dot) &&
+            std::isfinite(raw_sq) && std::isfinite(background_sq) && std::isfinite(excess)) {
+        const auto bp = [](float ratio) { return int16_t(std::round(10000.f * std::clamp(ratio, 0.f, 1.f))); };
+        floor_shape_bp = bp(1.f - dot / (std::sqrt(raw_sq) * std::sqrt(background_sq)));
+        floor_excess_bp = bp(excess / float(floor_power));
+        floor_hot_cells = int16_t(hot);
+    }
     for (unsigned i = 0; i < p.raised.size; ++i)
         if (raised[i].excess <= std::max(1.f, .25f*covariance[p.raised[i]/dir].peak))
             raised[i].excess = 0;
@@ -286,15 +302,61 @@ bool Spatial::standing(const uint8_t *points, size_t count) const {
     return false;
 }
 
+void Spatial::floor_points(const uint8_t *points, size_t count, FloorReading &reading) const {
+    const auto &bounds = p.bounds;
+    for (size_t i = 0; i < count; ++i) {
+        Point q;
+        std::memcpy(q.data(), points + i * sizeof(q), sizeof(q));
+        const double sq = double(q[0])*q[0] + double(q[1])*q[1] + double(q[2])*q[2];
+        if (!(sq <= 3.5*3.5)) continue;
+        Vec3 room = p.origin;
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) room[j] += p.rotation[3*j+k] * q[k];
+        if (room[0] < bounds[0]-bounds[4] || room[0] > bounds[1]+bounds[4] ||
+            room[1] < bounds[2] || room[1] > bounds[3]) continue;
+        if (room[2] < -.25) ++reading.below_points;
+        else if (room[2] <= .50 && (room[0] < bounds[0] || room[0] > bounds[1])) ++reading.low_points;
+    }
+}
+
 void Spatial::break_stream() {
     step(last + 1, nullptr, nullptr, 0);
     have_frame = false;
     hrs_power_reset(&alarm);
 }
 
+FloorReading FloorTrace::add(double raw_db) {
+    if (!std::isfinite(raw_db) || raw_db < 0) {
+        reset();
+        return {};
+    }
+    const auto cdb = [](double db) { return int16_t(std::min(std::round(100 * db), 32767.)); };
+    db[next] = raw_db;
+    next = (next + 1) % 11;
+    if (count < 11) ++count;
+    FloorReading reading{cdb(raw_db), -1};
+    if (count == 11) {
+        double sorted[11];
+        for (unsigned i = 0; i < 11; ++i) {
+            unsigned at = i;
+            while (at && sorted[at-1] > db[i]) {
+                sorted[at] = sorted[at-1];
+                --at;
+            }
+            sorted[at] = db[i];
+        }
+        const double spread = sorted[9] - sorted[1]; // P90 - P10 for 11 values.
+        reading.spread_cdb = cdb(spread);
+        reading.quiet_5s = spread < quiet_limit_db;
+    }
+    return reading;
+}
+
 SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points, size_t count) {
     bool gap = !iq || (have_frame && frame - last != 1);
     if (gap) {
+        floor_trace.reset();
+        fall_latch.break_evidence();
         occ_count = beam_count = 0;
         sums.fill({});
         energy.fill(0);
@@ -357,7 +419,21 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
     }
     HrsPowerEvent e{};
     double db = updated && p.floor.size != 0 ? 10 * std::log10(1 + floor_power) : NAN;
-    r.fall = hrs_power_update(&alarm, frame, db, r.presence == 0 && !standing(points, count), 0, &e);
+    if (updated) {
+        r.floor = floor_trace.add(db);
+        if (r.floor.raw_cdb >= 0) {
+            r.floor.shape_bp = floor_shape_bp;
+            r.floor.excess_bp = floor_excess_bp;
+            r.floor.hot_cells = floor_hot_cells;
+        }
+    }
+    floor_points(points, count, r.floor);
+    r.floor.standing = standing(points, count);
+    const bool floor_enabled = r.presence == 0 && !r.floor.standing;
+    r.floor.monitor_empty = floor_enabled;
+    r.fall = hrs_power_update(&alarm, frame, db, floor_enabled, 0, &e);
+    r.fall_code = fall_latch.update(r.fall != 0, gap || !available ? -1 : r.presence,
+                                   r.floor, available && updated);
     return r;
 }
 } // namespace hrs

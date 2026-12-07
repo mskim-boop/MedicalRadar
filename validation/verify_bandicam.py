@@ -61,13 +61,17 @@ def verify_bundle(bundle, manifest):
     return recording, features
 
 
+def reference_rows(features):
+    return [dict(frame=row["frame"], capture_elapsed_s=row["elapsed_s"],
+                 heart_mean_bpm=row["heart_mean_bpm"], respiration_mean_per_min=row["breath_mean_per_min"],
+                 presence=PRESENCE[row["presence"]], fall_event=int(row["alert"] == "True"))
+            for row in features]
+
+
 def compare_cpp(recording, features, cases):
     from gui_parity import build, prepare
 
-    reference = [dict(frame=row["frame"], capture_elapsed_s=row["elapsed_s"],
-                      heart_mean_bpm=row["heart_mean_bpm"], respiration_mean_per_min=row["breath_mean_per_min"],
-                      presence=PRESENCE[row["presence"]], fall_event=int(row["alert"] == "True"))
-                 for row in features]
+    reference = reference_rows(features)
     with tempfile.TemporaryDirectory() as directory:
         exe = Path(directory) / "hrs-replay.exe"
         profile = Path(directory) / "site.hrp2"

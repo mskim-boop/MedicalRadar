@@ -1,5 +1,6 @@
 """Exercise HRS_GUI2 monitoring and provisioning without accessing serial hardware."""
 import contextlib
+import http.client
 import io
 import json
 import os
@@ -7,6 +8,8 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 import zlib
@@ -84,8 +87,10 @@ class MonitorCases(unittest.TestCase):
         scene = [json.loads(line.removeprefix("SCENE_JSON ")) for line in stderr.getvalue().splitlines()
                  if line.startswith("SCENE_JSON ")]
         self.assertEqual(scene, [{"frame": 4294967295, "presence": True, "fall": True,
+                                  "fall_state": None, "fall_clear_reason": None,
                                   "scene_latency_ms": 12.345, "vitals_queue_depth": 12},
                                  {"frame": 0, "presence": None, "fall": False,
+                                  "fall_state": None, "fall_clear_reason": None,
                                   "scene_latency_ms": 25.9, "vitals_queue_depth": 13}])
         sim.data.extend(packet(2, record("BV2,0,721,151,192000,0")))
         session.poll()
@@ -119,6 +124,74 @@ class MonitorCases(unittest.TestCase):
         self.assertIn("RADAR_VITALS_QUEUE_FULL", stderr.getvalue())
         self.assertNotIn("No valid", stderr.getvalue())
 
+    def test_v3_jsonl_preserves_latch_through_unknown_and_joins_clear_reason(self):
+        sim, session, stdout, stderr = self.session(profile_reply("READY"), scene_events=True)
+        session.start()
+        for frame, (presence, event, state, reason) in enumerate([
+                (0, 1, 1, 0), (-1, 0, 1, 0), (0, 0, 1, 0), (0, 0, 0, 2), (0, 0, 0, 2)], 101):
+            sim.data.extend(packet(2, record(f"BP2,{frame},{presence},{event},12345,1,{state},{reason}")))
+            sim.data.extend(packet(2, record(f"BV2,{frame},-1,-1,20000,0")))
+        session.poll()
+        rows = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual([r["fall_state"] for r in rows], [1, 1, 1, 0, 0])
+        self.assertEqual([r["fall"] for r in rows], [True, False, False, False, False])
+        self.assertEqual([r["fall_clear_reason"] for r in rows], [None]*3 + ["floor_quiet"]*2)
+        self.assertEqual(sum(l.startswith("SCENE_JSON ") for l in stderr.getvalue().splitlines()), 5)
+
+    def test_v4_floor_diagnostics_are_immediate_and_in_joined_jsonl(self):
+        sim, session, stdout, stderr = self.session(profile_reply("READY"), scene_events=True)
+        session.start()
+        sim.data.extend(packet(2, record("BP2,106,0,0,22345,1,1,0,7318,6")))
+        session.poll()
+        self.assertFalse(stdout.getvalue())
+        scene = json.loads(next(l.removeprefix("SCENE_JSON ") for l in stderr.getvalue().splitlines()
+                                if l.startswith("SCENE_JSON ")))
+        self.assertEqual((scene["floor_raw_db"], scene["floor_spread_5s_db"]), (73.18, .06))
+        sim.data.extend(packet(2, record("BV2,106,-1,-1,25000,0")))
+        session.poll()
+        row = json.loads(stdout.getvalue())
+        self.assertEqual((row["floor_raw_db"], row["floor_spread_5s_db"]), (73.18, .06))
+
+    def test_v5_departure_clear_and_evidence_reach_dashboard_and_jsonl(self):
+        sim, session, stdout, stderr = self.session(profile_reply("READY"), scene_events=True)
+        session.start()
+        sim.data.extend(packet(2, record("BP2,170,0,0,26750,1,0,3,7169,2,3834,2264,73,2,0,0")))
+        sim.data.extend(packet(2, record("BV2,170,-1,-1,29000,0")))
+        session.poll()
+        scene = json.loads(next(l.removeprefix("SCENE_JSON ") for l in stderr.getvalue().splitlines()
+                                if l.startswith("SCENE_JSON ")))
+        joined = json.loads(stdout.getvalue())
+        for row in (scene, joined):
+            self.assertEqual((row["fall_state"], row["fall_clear_reason"], row["floor_shape_bp"]),
+                             (0, "floor_departure", 3834))
+            self.assertFalse(row["floor_standing"])
+        display = dashboard.FallDisplay()
+        display.accept({"frame": 169, "at": 1., "fall_state": 1, "fall": False})
+        self.assertIn("기립 후 바닥 공실 확인", display.accept({**scene, "at": 2.})["log"])
+
+    def test_manual_ack_uses_one_fixed_serial_command_and_reads_device_reply(self):
+        sim, session, stdout, stderr = self.session(profile_reply("READY"), scene_events=True)
+        session.start()
+        sim.data.extend(packet(1, b"FALL_ACK\r\nCLEARED\nDone\nmmwDemo:/>\n"))
+        session.handle_command("FALL_ACK")
+        self.assertEqual(sim.writes, [b"C:profileStatus\n", b"C:FALL_ACK\n"])
+        ack = json.loads(stderr.getvalue().splitlines()[-1].removeprefix("FALL_ACK_JSON "))
+        self.assertEqual(ack, {"ok": True, "result": "CLEARED"})
+        sim.data.extend(packet(2, record("BP2,170,0,0,26750,1,0,4,7169,2,3834,2264,73,2,0,0")))
+        sim.data.extend(packet(2, record("BV2,170,-1,-1,29000,0")))
+        session.poll()
+        self.assertEqual(json.loads(stdout.getvalue())["fall_clear_reason"], "manual")
+
+    def test_failed_manual_ack_does_not_report_a_clear(self):
+        sim, session, stdout, stderr = self.session(profile_reply("READY"), scene_events=True)
+        session.start()
+        sim.data.extend(packet(1, b"FALL_ACK\r\nSTORE_FAILED\nError -1\nmmwDemo:/>\n"))
+        session.handle_command("FALL_ACK")
+        ack = json.loads(stderr.getvalue().splitlines()[-1].removeprefix("FALL_ACK_JSON "))
+        self.assertFalse(ack["ok"])
+        self.assertIn("STORE_FAILED", ack["result"])
+        self.assertEqual(stdout.getvalue(), "")
+
     def test_ready_status_diagnostics_and_jsonl(self):
         sim, session, stdout, stderr = self.session(
             b"boot noise" + packet(1, b"vendor Error -1\nDone\nbare prompt") +
@@ -131,6 +204,7 @@ class MonitorCases(unittest.TestCase):
         self.assertEqual(json.loads(stdout.getvalue()), {
             "frame": 4294967295, "heart_bpm": 73.1, "respiration_per_min": 15.1,
             "presence": True, "fall": False,
+            "fall_state": None, "fall_clear_reason": None,
         })
         self.assertEqual(stderr.getvalue().splitlines(), [
             "Firmware note DATA_OVERFLOW", "Firmware note PRODUCT_AUTOSTART_FAILED",
@@ -232,6 +306,56 @@ class ProvisionCases(unittest.TestCase):
 
 
 class DashboardCases(unittest.TestCase):
+    def test_manual_http_ack_requires_a_fresh_active_latch_and_same_local_origin(self):
+        class Proc:
+            stdin = io.StringIO()
+
+            def poll(self):
+                return None
+
+        proc = Proc()
+        with dashboard.ThreadingHTTPServer(("127.0.0.1", 0), dashboard.Handler) as server:
+            server.monitor_proc, server.monitor_lock = proc, threading.Lock()
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            host = f"127.0.0.1:{server.server_port}"
+
+            def post(origin, action="fall-ack"):
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=2)) as conn:
+                    conn.request("POST", "/fall-ack", headers={"Host": host, "Origin": origin,
+                                 "X-MedicalRadar-Action": action})
+                    return conn.getresponse().status
+
+            try:
+                with patch.object(dashboard, "last_status", {"line": {"fields": {"wire": "6"}, "at": time.time()}}):
+                    with patch.object(dashboard, "last_fall", {"state": 1}):
+                        self.assertEqual(post("https://elsewhere.invalid"), 403)
+                        self.assertEqual(post(f"http://{host}", "wrong"), 403)
+                        self.assertEqual(proc.stdin.getvalue(), "")
+                        self.assertEqual(post(f"http://{host}"), 202)
+                        self.assertEqual(proc.stdin.getvalue(), "FALL_ACK\n")
+                    with patch.object(dashboard, "last_fall", {"state": 0}):
+                        self.assertEqual(post(f"http://{host}"), 409)
+                        self.assertEqual(proc.stdin.getvalue(), "FALL_ACK\n")
+            finally:
+                server.shutdown()
+                serving.join(2)
+
+    def test_latched_dashboard_transitions_ignore_unknown_and_duplicate_events(self):
+        display = dashboard.FallDisplay()
+        normal = {"frame": 21, "at": 1., "fall_state": 0, "fall": False}
+        self.assertNotIn("log", display.accept(normal))
+        start = display.accept({"frame": 22, "at": 1.1, "fall_state": 1, "fall": True})
+        self.assertTrue(start["observed_start"])
+        self.assertIsNone(display.accept({"frame": 23, "at": 1.2, "fall_state": 1, "fall": True}))
+        self.assertIsNone(display.accept({"frame": 24, "at": 1.3, "presence": None, "fall_state": None}))
+        self.assertEqual(display.previous, start)
+        end = display.accept({"frame": 25, "at": 1.4, "fall_state": 0, "fall_clear_reason": "presence"})
+        self.assertIn("재실 확인", end["log"])
+        self.assertIsNone(display.accept({**normal, "frame": 26}))
+        attached = dashboard.FallDisplay().accept({"frame": 25, "at": 1.7, "fall_state": 1, "fall": False})
+        self.assertFalse(attached["observed_start"])
+
     def test_scene_event_not_folded_into_joined_row_feed(self):
         class Child:
             stderr = io.StringIO('SCENE_JSON {"frame":21,"presence":true,"fall":false,'

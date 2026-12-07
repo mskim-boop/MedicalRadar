@@ -10,6 +10,7 @@ struct Measurement {
     uint32_t frame;
     int presence; // -1 unknown, 0 empty, 1 present
     int fall;     // event on this frame
+    uint8_t fall_code; // FallCode, separate from the GUI-equivalent event.
     Rates rates;  // NaN represents an unavailable measurement
 };
 
@@ -26,7 +27,7 @@ class Processor {
         : vitals(new(std::nothrow) Vitals(work, history)), spatial(new(std::nothrow) Spatial(profile)) {}
     bool initialized() const { return vitals && spatial && spatial->initialized(); }
     void set_spectrum_assistant(SpectrumAssistant *value) { vitals->set_assistant(value); }
-    bool decode_spatial(const uint8_t *, size_t, Measurement &, VitalInput *);
+    bool decode_spatial(const uint8_t *, size_t, Measurement &, VitalInput *, FloorReading * = nullptr);
     void measure_vitals(Measurement &m, const VitalInput &input) {
         m.rates = vitals->step(m.frame, m.presence == 1 ? &input : nullptr, m.presence);
     }
@@ -35,6 +36,8 @@ class Processor {
     uint32_t peak_history_bytes() const { return vitals->peak_history_bytes(); }
     void break_stream() { spatial->break_stream(); vitals->break_stream(); }
     void reset_spatial() { spatial->break_stream(); }
+    void restore_fall(uint8_t code) { spatial->restore_fall(code); }
+    uint8_t fall_code() const { return spatial->fall_code(); }
     void reset_vitals(bool clear_metrics) {
         vitals->break_stream();
         if (clear_metrics) vitals->clear_history_metrics();
