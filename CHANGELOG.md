@@ -1,3 +1,7 @@
+## medicalradar-com6-wifi-handoff-v0.1.0
+
+`wifiCode/`에 COM6 HRS Wi‑Fi 펌웨어와 PC I/Q 수신·표시 코드, TI 입력 복구와 검증 기록을 모았다. [CHG-0014](reports/CHG-0014.md)
+
 # 변경 이력
 
 | 날짜 | 버전 | 변경 |

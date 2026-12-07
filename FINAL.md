@@ -1,3 +1,7 @@
+# COM6 HRS Wi‑Fi 원신호 인수인계
+
+상태는 인수인계 복사본 검증 완료다. `medicalradar-com6-wifi-handoff-v0.1.0` 태그의 [wifiCode 인수인계 안내](wifiCode/README.md)에 COM6용 Wi‑Fi 펌웨어, PC 수신기, I/Q 뷰어와 실행·복구 방법을 모았다. 복사본의 SHA-256, 펌웨어 빌드 입력 생성, 수신 테스트 5개와 뷰어 CLI를 검증했다. [CHG-0014](reports/CHG-0014.md)
+
 # MedicalRadar COM3 릴리스
 
 ## 2026-12-07 · `medicalradar-com3-refactor-10` · COM3 학습·적용·복원 검증 완료

@@ -1,0 +1,685 @@
+--- a/firmware/patient_bridge/main.cpp
++++ b/firmware/patient_bridge/main.cpp
+@@ -2,7 +2,9 @@
+ #include "driver/uart.h"
+ #include "patient_core.h"
+ #include "sensor_profile.h"
+-#ifdef HRS_HYBRID
++#include "wifi_raw.h"
++#ifdef HRS_HYBRID
++#include <Preferences.h>
+ #include "hybrid_storage.h"
+ static HybridStorage installation;
+ #else
+@@ -12,8 +14,11 @@
+ static QueueHandle_t q1,q2;
+ static uint32_t bridgeSeq=0,frameCount=0,badFrames=0,overflows=0;
+ static bool productMode=true,maintenance=false,hostOwned=false,autoWaiting=false,measuring=false;
++static bool wifiOnlyMode=false;
++static uint32_t wifiOnlyBytes=0;
+ static char commandLine[256],automaticReply[1024];static size_t commandLength=0,replyLength=0;
+-static uint8_t pending[24576];static size_t pendingLength=0;
++static constexpr size_t pendingCapacity=24576;
++static uint8_t *pending=nullptr;static size_t pendingLength=0;
+ /* Raw frames use a bounded queue and spare TX capacity only. Measurements keep
+  * priority; saturation drops complete raw frames and is reported explicitly. */
+ static uint8_t *rawFrames[2]={nullptr,nullptr};static uint32_t rawLengths[2],rawIds[2],rawCrcs[2];
+@@ -24,8 +29,8 @@
+ static SemaphoreHandle_t rawMutex,txMutex;
+ struct MutexGuard {
+  SemaphoreHandle_t handle;
+- explicit MutexGuard(SemaphoreHandle_t h):handle(h){xSemaphoreTake(handle,portMAX_DELAY);}
+- ~MutexGuard(){xSemaphoreGive(handle);}
++ explicit MutexGuard(SemaphoreHandle_t h):handle(h){if(handle)xSemaphoreTake(handle,portMAX_DELAY);}
++ ~MutexGuard(){if(handle)xSemaphoreGive(handle);}
+ };
+ #define RAW_LOCK MutexGuard rawGuard(rawMutex)
+ #else
+@@ -53,7 +58,7 @@
+  for(auto &buffer:rawFrames){free(buffer);buffer=nullptr;}
+ }
+ #ifdef HRS_HYBRID
+-static void resetProcessing(){hybrid_break();}
++static void resetProcessing(){if(!wifiOnlyMode)hybrid_break();}
+ #else
+ static void resetProcessing(){pm_reset();bedFall.breakStream();}
+ #endif
+@@ -103,6 +108,7 @@
+ }
+ #endif
+ static void resetRadar(bool flashing){
++ wifiRawGap();
+  measuring=false;pendingLength=0;clearRaw();resetProcessing();
+  digitalWrite(21,LOW);digitalWrite(32,LOW);digitalWrite(5,LOW);
+  pinMode(21,OUTPUT);pinMode(32,OUTPUT);pinMode(5,OUTPUT);
+@@ -156,14 +162,14 @@
+ }
+ static void processData(const uint8_t *data,size_t n){
+  static const uint8_t magic[8]={2,1,4,3,6,5,8,7};
+- if(n+pendingLength>sizeof(pending)){pendingLength=0;badFrames++;resetProcessing();}
++ if(n+pendingLength>pendingCapacity){pendingLength=0;badFrames++;resetProcessing();}
+  memcpy(pending+pendingLength,data,n);pendingLength+=n;
+  while(pendingLength>=40){
+   size_t start=0;while(start+8<=pendingLength&&memcmp(pending+start,magic,8))start++;
+   if(start){memmove(pending,pending+start,pendingLength-start);pendingLength-=start;}
+   if(pendingLength<40)return;
+   uint32_t length=u32(pending+12);
+-  if(length<40||length>sizeof(pending)){memmove(pending,pending+1,--pendingLength);badFrames++;resetProcessing();continue;}
++  if(length<40||length>pendingCapacity){memmove(pending,pending+1,--pendingLength);badFrames++;resetProcessing();continue;}
+   if(pendingLength<length)return;
+   processFrame(pending,length);memmove(pending,pending+length,pendingLength-length);pendingLength-=length;
+  }
+@@ -171,6 +177,8 @@
+ static void pump(uart_port_t port,uint8_t channel,QueueHandle_t q){
+  uart_event_t event;
+  while(xQueueReceive(q,&event,0)==pdTRUE){
++  if(channel==2&&(event.type==UART_FIFO_OVF||event.type==UART_BUFFER_FULL||
++                 event.type==UART_FRAME_ERR||event.type==UART_PARITY_ERR))wifiRawGap();
+   if(event.type==UART_FIFO_OVF||event.type==UART_BUFFER_FULL){overflows++;pendingLength=0;resetProcessing();note(channel==1?"CLI_OVERFLOW":"DATA_OVERFLOW");}
+   if(event.type==UART_FRAME_ERR||event.type==UART_PARITY_ERR)note(channel==1?"CLI_FRAMING_ERROR":"DATA_FRAMING_ERROR");
+  }
+@@ -182,7 +190,13 @@
+     size_t copy=min((size_t)n,sizeof(automaticReply)-1-replyLength);memcpy(automaticReply+replyLength,b,copy);replyLength+=copy;automaticReply[replyLength]=0;
+     if(autoWaiting&&strstr(automaticReply,"Done")){autoWaiting=false;automaticIndex++;replyLength=0;}
+    }
+-  }else if(productMode&&!maintenance)processData(b,n);else emit(2,b,n);
++  }else{
++   wifiRawEnqueue(b,n);
++   if(wifiOnlyMode){
++    wifiOnlyBytes+=n;
++    if(maintenance)emit(2,b,n);
++   }else if(productMode&&!maintenance)processData(b,n);else emit(2,b,n);
++  }
+  }
+ }
+ static void automaticConfiguration(){
+@@ -190,14 +204,60 @@
+  if(autoWaiting){if((int32_t)(millis()-automaticDeadline)>0){hostOwned=true;note("PRODUCT_AUTOSTART_FAILED");}return;}
+  const char *line=SENSOR_PROFILE[automaticIndex];uart_write_bytes(UART_NUM_1,line,strlen(line));uart_write_bytes(UART_NUM_1,"\r\n",2);replyLength=0;automaticReply[0]=0;autoWaiting=true;automaticDeadline=millis()+7000;
+ }
++#ifdef HRS_HYBRID
++static constexpr char wifiModeNamespace[]="hrs-wifi-mode";
++static constexpr char wifiOnlyKey[]="raw-only-v1";
++
++static bool loadWifiOnlyMode(){
++ Preferences prefs;
++ return prefs.begin(wifiModeNamespace,true) && prefs.getBool(wifiOnlyKey,false);
++}
++
++static const char *saveWifiOnlyMode(bool rawOnly){
++ Preferences prefs;
++ if(!prefs.begin(wifiModeNamespace,false))return "WIFI_MODE_SAVE_FAILED";
++ if(rawOnly){
++  if(prefs.putBool(wifiOnlyKey,true)!=sizeof(uint8_t) || !prefs.getBool(wifiOnlyKey,false))
++   return "WIFI_MODE_SAVE_FAILED";
++ }else if(prefs.isKey(wifiOnlyKey) && !prefs.remove(wifiOnlyKey)){
++  return "WIFI_MODE_SAVE_FAILED";
++ }
++ return rawOnly?"WIFI_MODE_RAW_ONLY_SAVED_REBOOT":"WIFI_MODE_HYBRID_SAVED_REBOOT";
++}
++
++static void wifiModeStatus(){
++ const char *profile=(hostOwned||maintenance)?"host":
++     automaticIndex>=SENSOR_PROFILE_COUNT?"ready":autoWaiting?"running":"pending";
++ char status[152];
++ snprintf(status,sizeof(status),"WIFI_MODE_V1 active=%s next=%s profile=%s uart_bytes=%lu uart_overflow=%lu",
++     wifiOnlyMode?"raw_only":"hybrid",loadWifiOnlyMode()?"raw_only":"hybrid",profile,
++     (unsigned long)wifiOnlyBytes,(unsigned long)overflows);
++ note(status);
++}
++#endif
++
+ static void handleCommand(char *s){
++#ifdef HRS_HYBRID
++ if(!strcmp(s,"WIFI_MODE_STATUS")){wifiModeStatus();return;}
++ if(!strcmp(s,"WIFI_MODE:RAW_ONLY")){note(saveWifiOnlyMode(true));return;}
++ if(!strcmp(s,"WIFI_MODE:CLEAR")){note(saveWifiOnlyMode(false));return;}
++#endif
+  if(!strcmp(s,"PING")){note("PONG");return;}
++ if(!strcmp(s,"WIFI_RAW_STATUS")){
++  char status[256];wifiRawDescribe(status,sizeof(status));note(status);return;
++ }
++ if(!strcmp(s,"WIFI_RAW_STATS")){
++  char status[192];wifiRawStats(status,sizeof(status));note(status);return;
++ }
++ if(!strncmp(s,"WIFI_CONFIG:",12)){
++  note(wifiRawConfigure(s+12));memset(commandLine,0,sizeof(commandLine));return;
++ }
+  if(!strcmp(s,"MODE:BRIDGE")){disableRaw();maintenance=true;productMode=false;hostOwned=true;pendingLength=0;resetProcessing();note("BRIDGE_MODE_READY");return;}
+- if(!strcmp(s,"MODE:PRODUCT")){disableRaw();maintenance=false;productMode=true;pendingLength=0;resetProcessing();note("PRODUCT_MODE_READY");return;}
++ if(!strcmp(s,"MODE:PRODUCT")){disableRaw();maintenance=false;productMode=true;pendingLength=0;resetProcessing();note(wifiOnlyMode?"WIFI_RAW_ONLY_READY":"PRODUCT_MODE_READY");return;}
+  if(!strcmp(s,"BOOT_FLASH")){maintenance=true;productMode=false;hostOwned=true;resetRadar(true);return;}
+  if(!strcmp(s,"RESET_RUN")){maintenance=false;productMode=true;hostOwned=false;resetRadar(false);return;}
+  if(!strcmp(s,"BREAK")){uart_wait_tx_done(UART_NUM_1,pdMS_TO_TICKS(100));pinMode(10,OUTPUT);digitalWrite(10,LOW);delay(100);digitalWrite(10,HIGH);uart_set_pin(UART_NUM_1,10,9,UART_PIN_NO_CHANGE,UART_PIN_NO_CHANGE);note("BREAK_SENT");return;}
+- if(!strncmp(s,"DATA_BAUD:",10)){int rate=atoi(s+10);if(rate==115200||rate==230400||rate==460800||rate==921600){uart_flush_input(UART_NUM_2);uart_set_baudrate(UART_NUM_2,rate);note("DATA_BAUD_OK");}else note("BAD_BAUD");return;}
++ if(!strncmp(s,"DATA_BAUD:",10)){int rate=atoi(s+10);if(rate==115200||rate==230400||rate==460800||rate==921600){wifiRawGap();uart_flush_input(UART_NUM_2);uart_set_baudrate(UART_NUM_2,rate);note("DATA_BAUD_OK");}else note("BAD_BAUD");return;}
+  if(!strncmp(s,"H:",2)){
+   maintenance=true;productMode=false;hostOwned=true;uint8_t bytes[120];unsigned value;size_t n=0;bool ok=((strlen(s)-2)%2==0);
+   for(size_t i=2;ok&&i<strlen(s);i+=2){if(n>=sizeof(bytes)||!isxdigit(s[i])||!isxdigit(s[i+1])||sscanf(s+i,"%2x",&value)!=1)ok=false;else bytes[n++]=(uint8_t)value;}
+@@ -206,6 +266,9 @@
+  if(strncmp(s,"C:",2))return;
+  s+=2;
+ #ifdef HRS_HYBRID
++ if(wifiOnlyMode && (!strncmp(s,"hybrid",6) || !strcmp(s,"bedFallAck"))){
++  reply(s,false,"HYBRID_DISABLED_WIFI_RAW_ONLY");return;
++ }
+  if(!strcmp(s,"hybridStatus")){
+   char info[120];
+   const char *phases[]={"NEEDS_SITE","WARMUP","LEARNING","READY","RESOURCE_ERROR"};
+@@ -253,6 +316,7 @@
+ #endif
+  if(!strcmp(s,"rawCapture 1")||!strcmp(s,"rawCapture 0")){
+   if(s[11]=='1'){
++   if(wifiOnlyMode){reply(s,false,"USB_RAW_CAPTURE_DISABLED_WIFI_RAW_ONLY");return;}
+    if(!enableRaw()){reply(s,false,"RAW_BUFFER_ALLOCATION_FAILED");return;}
+    rawEnabled=true;
+   }else disableRaw();
+@@ -275,23 +339,33 @@
+ void setup(){
+  Serial.setRxBufferSize(2048);Serial.setTxBufferSize(4096);Serial.begin(921600);delay(500);
+ #ifdef HRS_HYBRID
+- rawMutex=xSemaphoreCreateMutex();txMutex=xSemaphoreCreateMutex();
+- if(!rawMutex||!txMutex) abort();
+- installation.begin();
++ wifiOnlyMode=loadWifiOnlyMode();
++#endif
++ if(!wifiOnlyMode){
++  pending=(uint8_t *)malloc(pendingCapacity);
++  if(!pending){note("DATA_BUFFER_ALLOC_FAILED");while(true)delay(1000);}
++ }
++#ifdef HRS_HYBRID
++ if(!wifiOnlyMode){
++  rawMutex=xSemaphoreCreateMutex();txMutex=xSemaphoreCreateMutex();
++  if(!rawMutex||!txMutex) abort();
++  installation.begin();
++ }
+ #else
+  bedFall.begin();
+ #endif
+  bool c=initUart(UART_NUM_1,115200,10,9,&q1),d=initUart(UART_NUM_2,921600,UART_PIN_NO_CHANGE,18,&q2);
+ #ifdef HRS_HYBRID
+- note(c&&d?"HRS_HYBRID_READY HB1 RAW1":"UART_INIT_FAILED");
++ note(c&&d?(wifiOnlyMode?"WIFI_RAW_ONLY_READY":"HRS_HYBRID_READY HB1 RAW1"):"UART_INIT_FAILED");
+ #else
+  note(c&&d?"PATIENT_PRODUCT_READY v0.4.0-rc.5 RAW1 BED_FALL":"UART_INIT_FAILED");
+ #endif
+  if(!c||!d)while(true)delay(1000);
+  resetRadar(false);
+ #ifdef HRS_HYBRID
+- if(xTaskCreatePinnedToCore(rawTransmitter,"hrs-raw-tx",3072,nullptr,2,nullptr,0)!=pdPASS) abort();
+-#endif
++ if(!wifiOnlyMode && xTaskCreatePinnedToCore(rawTransmitter,"hrs-raw-tx",3072,nullptr,2,nullptr,0)!=pdPASS) abort();
++#endif
++ note(wifiRawStart());
+ }
+ void loop(){
+  while(Serial.available()){
+@@ -300,7 +374,7 @@
+   else if(commandLength<sizeof(commandLine)-1)commandLine[commandLength++]=c;
+   else{commandLength=0;note("COMMAND_TOO_LONG");}
+  }
+- pump(UART_NUM_1,1,q1);pump(UART_NUM_2,2,q2);automaticConfiguration();
++ pump(UART_NUM_1,1,q1);pump(UART_NUM_2,2,q2);wifiRawFlushIdle();automaticConfiguration();
+  #ifndef HRS_HYBRID
+  pumpRaw();
+  #endif
+--- a/firmware/patient_bridge/build_hybrid.py
++++ b/firmware/patient_bridge/build_hybrid.py
+@@ -11,12 +11,12 @@
+ sys.path.insert(0,str(ROOT/"combined"))
+ from reflection_live import ReflectionGrid
+ 
+-def build(work):
++def build(work, *, stage_only=False):
+     source=Path(__file__).resolve().parent
+     target=work/"src"
+     target.mkdir(parents=True,exist_ok=True)
+     for name in ("main.cpp","bed_fall.cpp","bed_fall.h","below_floor.inc","hybrid_storage.h","boot_reflection.h","hybrid.cpp","hybrid.h",
+-                 "scene_window.c","scene_window.h","empty_power_fall.c","empty_power_fall.h"):
++                 "scene_window.c","scene_window.h","empty_power_fall.c","empty_power_fall.h","wifi_raw.cpp","wifi_raw.h","wifi_route.h"):
+         shutil.copy2(source/name,target/name)
+     shutil.copy2(ROOT/"firmware/patient_source/patient_core.h",target/"patient_core.h")
+     grid=ReflectionGrid(dict(x=0,y=0,z=0,yaw=0,pitch=0,roll=0))
+@@ -29,11 +29,21 @@
+     lines=[s.strip() for s in cfg.splitlines() if s.strip() and not s.lstrip().startswith("%")]
+     (target/"sensor_profile.h").write_text("static const char *SENSOR_PROFILE[]={\n"+
+         ",\n".join(map(json.dumps,lines))+"};\n#define SENSOR_PROFILE_COUNT (sizeof(SENSOR_PROFILE)/sizeof(SENSOR_PROFILE[0]))\n")
+-    (work/"platformio.ini").write_text("[env:esp32]\nplatform = espressif32@7.0.1\nboard = esp32dev\nframework = arduino\nbuild_flags = -DHRS_HYBRID -DHRS_COMPACT_FLOOR_WEIGHTS -DCORE_DEBUG_LEVEL=0\n")
++    (work/"platformio.ini").write_text("[env:esp32]\nplatform = espressif32@7.0.1\nboard = esp32dev\nframework = arduino\nboard_build.partitions = com6_partitions.csv\nbuild_flags = -DHRS_HYBRID -DHRS_COMPACT_FLOOR_WEIGHTS -DCORE_DEBUG_LEVEL=0 -DHRS_WIFI_RAW -DHRS_WIFI_QUEUE_LENGTH=3\n")
++    (work/"com6_partitions.csv").write_text(
++        "nvs,data,nvs,0x9000,0x5000,\n"
++        "otadata,data,ota,0xe000,0x2000,\n"
++        "app0,app,ota_0,0x10000,0x1e0000,\n"
++        "app1,app,ota_1,0x1f0000,0x1e0000,\n"
++        "spiffs,data,spiffs,0x3d0000,0x30000,\n", encoding="ascii")
++    if stage_only:
++        return
+     subprocess.run([sys.executable,"-m","platformio","run","--project-dir",str(work)],check=True)
+     image=work/".pio/build/esp32/firmware.bin"
+     print(image,hashlib.sha256(image.read_bytes()).hexdigest())
+ if __name__=="__main__":
+     p=argparse.ArgumentParser(description=__doc__)
+     p.add_argument("work",type=Path)
+-    build(p.parse_args().work.resolve())
++    p.add_argument("--stage-only", action="store_true")
++    args = p.parse_args()
++    build(args.work.resolve(), stage_only=args.stage_only)
+--- /dev/null
++++ b/firmware/patient_bridge/wifi_raw.cpp
+@@ -0,0 +1,271 @@
++#include "wifi_raw.h"
++
++#ifdef HRS_WIFI_RAW
++#include <Arduino.h>
++#include <Preferences.h>
++#include <WiFi.h>
++#include <WiFiClientSecure.h>
++#include <atomic>
++#include <esp_heap_caps.h>
++#include <esp_system.h>
++#include <mbedtls/base64.h>
++#include "wifi_route.h"
++
++namespace {
++constexpr char kNamespace[] = "hrs-raw-wifi";
++constexpr char kConfigKey[] = "config-v1";
++constexpr char kIdentity[] = "hrs-raw-v1";
++constexpr size_t kHeaderLength = 11;
++constexpr size_t kChunkLimit = 1000;  // Fits the existing 1024-byte wire limit.
++constexpr uint32_t kFlushIdleMs = 4;
++#ifndef HRS_WIFI_QUEUE_LENGTH
++#define HRS_WIFI_QUEUE_LENGTH 24
++#endif
++constexpr size_t kQueueLength = HRS_WIFI_QUEUE_LENGTH;
++
++struct Config {
++  char ssid[33];
++  char password[65];
++  uint8_t address[4];
++  uint8_t port[2];
++  char key[65];
++};
++static_assert(sizeof(Config) == 169, "USB configuration format changed");
++
++struct Chunk {
++  // A queued chunk stores its connection generation where the wire magic goes.
++  uint8_t bytes[kHeaderLength + kChunkLimit];
++};
++
++Config config{};
++QueueHandle_t queue = nullptr;
++TaskHandle_t txTask = nullptr;
++std::atomic<bool> configured{false};
++std::atomic<uint32_t> connection{0};  // Odd while a TLS session is active.
++std::atomic<bool> queueFailed{false};
++std::atomic<int> tlsError{0};
++std::atomic<size_t> tlsFree{0};
++std::atomic<size_t> tlsLargest{0};
++WiFiRouteStats routeStats;
++constexpr uint32_t kTlsHeap = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
++std::atomic<uint32_t> sentChunks{0};
++std::atomic<uint32_t> sentBytes{0};
++std::atomic<uint32_t> droppedChunks{0};
++std::atomic<uint32_t> droppedBytes{0};
++std::atomic<uint32_t> writeErrors{0};
++std::atomic<uint32_t> idleCloses{0};
++// Only the UART producer reads and modifies the accumulator.
++Chunk pending{};
++uint16_t pendingLength = 0;
++uint32_t lastInput = 0;
++uint32_t sequence = 0;
++
++void putLittle32(uint8_t *dest, uint32_t value) {
++  dest[0] = uint8_t(value);
++  dest[1] = uint8_t(value >> 8);
++  dest[2] = uint8_t(value >> 16);
++  dest[3] = uint8_t(value >> 24);
++}
++
++uint32_t getLittle32(const uint8_t *data) {
++  return uint32_t(data[0]) | (uint32_t(data[1]) << 8) |
++         (uint32_t(data[2]) << 16) | (uint32_t(data[3]) << 24);
++}
++
++uint16_t payloadLength(const Chunk &chunk) {
++  return uint16_t(chunk.bytes[5]) | (uint16_t(chunk.bytes[6]) << 8);
++}
++
++void flushPending(uint32_t generation) {
++  if (!pendingLength) return;
++  if ((generation & 1u) && generation == getLittle32(pending.bytes)) {
++    pending.bytes[4] = 2;
++    pending.bytes[5] = uint8_t(pendingLength);
++    pending.bytes[6] = uint8_t(pendingLength >> 8);
++    // Advance even on a full queue so the receiver can split the recording.
++    putLittle32(pending.bytes + 7, sequence++);
++    if (xQueueSend(queue, &pending, 0) != pdTRUE) {
++      droppedChunks.fetch_add(1);
++      droppedBytes.fetch_add(pendingLength);
++    }
++  }
++  pendingLength = 0;
++}
++
++bool validConfig(const Config &value) {
++  if (!value.ssid[0] || value.ssid[32] || value.password[64] || value.key[64] ||
++      !(value.port[0] || value.port[1]) || !value.address[0] || value.address[0] >= 224) {
++    return false;
++  }
++  for (size_t i = 0; i < 64; ++i) {
++    const char ch = value.key[i];
++    if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) return false;
++  }
++  return true;
++}
++
++bool loadConfig() {
++  Preferences preferences;
++  return preferences.begin(kNamespace, true) &&
++         preferences.getBytesLength(kConfigKey) == sizeof(config) &&
++         preferences.getBytes(kConfigKey, &config, sizeof(config)) == sizeof(config) &&
++         validConfig(config);
++}
++
++void sendRaw(void *) {
++  WiFi.persistent(false);
++  WiFi.mode(WIFI_STA);
++  WiFi.setAutoReconnect(true);
++  WiFi.setSleep(false);
++  if (config.password[0]) WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
++  WiFi.begin(config.ssid, config.password);
++  const IPAddress address(config.address[0], config.address[1], config.address[2], config.address[3]);
++  const uint16_t port = uint16_t(config.port[0]) | (uint16_t(config.port[1]) << 8);
++  WiFiRoute route(config.ssid, config.password, address, routeStats);
++  WiFiClientSecure client;
++  client.setPreSharedKey(kIdentity, config.key);
++  client.setHandshakeTimeout(3);
++  int idle = 0;
++  for (;;) {
++    if (WiFi.status() != WL_CONNECTED) {
++      route.offline();
++      vTaskDelay(pdMS_TO_TICKS(2000));
++      continue;
++    }
++    route.online();
++    tlsFree.store(heap_caps_get_free_size(kTlsHeap));
++    tlsLargest.store(heap_caps_get_largest_free_block(kTlsHeap));
++    if (!client.connect(address, port, 3000)) {
++      char error[64];
++      tlsError.store(client.lastError(error, sizeof(error)));
++      route.failed();
++      vTaskDelay(pdMS_TO_TICKS(2000));
++      continue;
++    }
++    tlsError.store(0);
++    route.connected();
++    // Reserve the radio queue after mbedTLS has allocated its record buffers.
++    if (!queue) queue = xQueueCreate(kQueueLength, sizeof(Chunk));
++    queueFailed.store(!queue);
++    if (!queue) {
++      client.stop();
++      vTaskDelay(pdMS_TO_TICKS(2000));
++      continue;
++    }
++    client.setTimeout(2);
++    xQueueReset(queue);
++    const uint32_t generation = connection.fetch_add(1) + 1;
++    idle = 0;
++    while (WiFi.status() == WL_CONNECTED) {
++      Chunk chunk;
++      if (xQueueReceive(queue, &chunk, pdMS_TO_TICKS(500)) == pdTRUE) {
++        if (getLittle32(chunk.bytes) != generation) continue;
++        idle = 0;
++        memcpy(chunk.bytes, "R8BR", 4);
++        const uint16_t size = payloadLength(chunk);
++        const size_t total = kHeaderLength + size;
++        if (client.write(chunk.bytes, total) != total) {
++          writeErrors.fetch_add(1);
++          break;
++        }
++        sentChunks.fetch_add(1);
++        sentBytes.fetch_add(size);
++      } else if (++idle >= 10) {
++        idleCloses.fetch_add(1);
++        break;
++      }
++    }
++    connection.fetch_add(1);
++    client.stop();
++  }
++}
++}  // namespace
++
++const char *wifiRawStart() {
++  if (!loadConfig()) return "WIFI_RAW_UNCONFIGURED";
++  if (xTaskCreatePinnedToCore(sendRaw, "hrs-raw-wifi", 8192, nullptr, 1, &txTask, 0) != pdPASS) {
++    return "WIFI_RAW_TASK_FAILED";
++  }
++  configured.store(true);
++  return "WIFI_RAW_STARTING";
++}
++
++const char *wifiRawConfigure(const char *encoded) {
++  Config next{};
++  size_t length = 0;
++  const int result = mbedtls_base64_decode(reinterpret_cast<uint8_t *>(&next), sizeof(next),
++      &length, reinterpret_cast<const uint8_t *>(encoded), strlen(encoded));
++  if (result || length != sizeof(next) || !validConfig(next)) return "WIFI_RAW_BAD_CONFIG";
++  Preferences preferences;
++  if (!preferences.begin(kNamespace, false) ||
++      preferences.putBytes(kConfigKey, &next, sizeof(next)) != sizeof(next)) {
++    return "WIFI_RAW_CONFIG_FAILED";
++  }
++  return "WIFI_RAW_CONFIG_SAVED_REBOOT";
++}
++
++void wifiRawGap() {
++  flushPending(connection.load());
++  ++sequence;
++}
++
++void wifiRawStats(char *buffer, size_t length) {
++  snprintf(buffer, length, "WIFI_RAW_STATS sent_chunks=%lu sent_bytes=%lu "
++      "dropped_chunks=%lu dropped_bytes=%lu write_errors=%lu idle_closes=%lu "
++      "reset=%d tx_stack_min=%lu",
++      (unsigned long)sentChunks.load(), (unsigned long)sentBytes.load(),
++      (unsigned long)droppedChunks.load(), (unsigned long)droppedBytes.load(),
++      (unsigned long)writeErrors.load(), (unsigned long)idleCloses.load(),
++      int(esp_reset_reason()), (unsigned long)(txTask ? uxTaskGetStackHighWaterMark(txTask) : 0));
++}
++
++void wifiRawDescribe(char *buffer, size_t length) {
++  const bool active = configured.load();
++  const bool online = active && WiFi.status() == WL_CONNECTED;
++  const IPAddress ip = online ? WiFi.localIP() : IPAddress(0, 0, 0, 0);
++  const IPAddress gateway = online ? WiFi.gatewayIP() : IPAddress(0, 0, 0, 0);
++  const IPAddress destination(config.address[0], config.address[1], config.address[2], config.address[3]);
++  wifi_ap_record_t ap{};
++  if (online) esp_wifi_sta_get_ap_info(&ap);
++  const auto *bssid = ap.bssid;
++  snprintf(buffer, length, "WIFI_RAW_V1 configured=%u wifi=%u tls=%u ip=%u.%u.%u.%u "
++      "free=%lu largest=%lu tls_free=%lu tls_largest=%lu tls_error=%d queue_failed=%u "
++      "bssid=%02x:%02x:%02x:%02x:%02x:%02x gw=%u.%u.%u.%u onlink=%u aps=%u scan=%d switches=%u",
++      unsigned(active), unsigned(online), unsigned(connection.load() & 1u),
++      unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]), unsigned(ip[3]),
++      (unsigned long)heap_caps_get_free_size(kTlsHeap),
++      (unsigned long)heap_caps_get_largest_free_block(kTlsHeap),
++      (unsigned long)tlsFree.load(), (unsigned long)tlsLargest.load(),
++      tlsError.load(), unsigned(queueFailed.load()),
++      unsigned(bssid[0]), unsigned(bssid[1]), unsigned(bssid[2]),
++      unsigned(bssid[3]), unsigned(bssid[4]), unsigned(bssid[5]),
++      unsigned(gateway[0]), unsigned(gateway[1]), unsigned(gateway[2]), unsigned(gateway[3]),
++      unsigned(online && wifiOnSubnet(destination)), routeStats.candidates.load(),
++      routeStats.scanResult.load(), routeStats.switches.load());
++}
++
++void wifiRawEnqueue(const uint8_t *bytes, size_t length) {
++  const uint32_t generation = connection.load();
++  if (!(generation & 1u)) {
++    pendingLength = 0;
++    return;
++  }
++  if (pendingLength && generation != getLittle32(pending.bytes)) pendingLength = 0;
++  while (length) {
++    if (!pendingLength) putLittle32(pending.bytes, generation);
++    const size_t copy = min(length, kChunkLimit - pendingLength);
++    memcpy(pending.bytes + kHeaderLength + pendingLength, bytes, copy);
++    pendingLength += copy;
++    bytes += copy;
++    length -= copy;
++    if (pendingLength == kChunkLimit) flushPending(generation);
++  }
++  lastInput = millis();
++}
++
++void wifiRawFlushIdle() {
++  if (pendingLength && millis() - lastInput >= kFlushIdleMs) {
++    flushPending(connection.load());
++  }
++}
++#endif
+--- /dev/null
++++ b/firmware/patient_bridge/wifi_raw.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++#ifdef HRS_WIFI_RAW
++#include <stddef.h>
++#include <stdint.h>
++
++const char *wifiRawStart();
++const char *wifiRawConfigure(const char *encoded);
++void wifiRawDescribe(char *buffer, size_t length);
++void wifiRawStats(char *buffer, size_t length);
++void wifiRawEnqueue(const uint8_t *bytes, size_t length);
++void wifiRawGap();
++void wifiRawFlushIdle();
++#endif
+--- /dev/null
++++ b/firmware/patient_bridge/wifi_route.h
+@@ -0,0 +1,125 @@
++#pragma once
++
++#include <WiFi.h>
++#include <atomic>
++#include <cstring>
++#include <esp_wifi.h>
++
++struct WiFiRouteStats {
++  std::atomic<int> scanResult{-1};
++  std::atomic<unsigned> candidates{0};
++  std::atomic<unsigned> switches{0};
++};
++
++inline bool wifiOnSubnet(IPAddress destination) {
++  const uint32_t mask = uint32_t(WiFi.subnetMask());
++  return mask && ((uint32_t(destination) ^ uint32_t(WiFi.localIP())) & mask) == 0;
++}
++
++class WiFiRoute {
++ public:
++  WiFiRoute(const char *ssid, const char *password, IPAddress destination, WiFiRouteStats &stats)
++      : ssid_(ssid), password_(password), destination_(destination), stats_(stats) {}
++
++  void offline() {
++    if (!pinned_) return;
++    const uint32_t now = millis();
++    if (!offlineSince_) offlineSince_ = now;
++    if (now - offlineSince_ >= kAssociationTimeout) tryNext();
++  }
++
++  void online() { offlineSince_ = 0; }
++
++  void failed() {
++    // Authentication or heap failures on a usable subnet should not roam the radio.
++    if (wifiOnSubnet(destination_)) {
++      failures_ = 0;
++      return;
++    }
++    if (++failures_ < kFailureLimit) return;
++    failures_ = 0;
++    if (pinned_) {
++      tryNext();
++      return;
++    }
++    const uint32_t now = millis();
++    if (scanned_ && now - lastScan_ < kScanCooldown) return;
++    scan();
++    if (count_) tryNext();
++  }
++
++  void connected() { failures_ = 0; }
++
++ private:
++  struct AccessPoint {
++    uint8_t bssid[6];
++    int32_t channel;
++  };
++
++  static constexpr unsigned kFailureLimit = 3;
++  static constexpr uint32_t kAssociationTimeout = 12000;
++  static constexpr uint32_t kScanCooldown = 60000;
++  static constexpr unsigned kAlternateLimit = 8;
++
++  bool compatible(uint8_t auth) const {
++    if (!password_[0]) return auth == WIFI_AUTH_OPEN;
++    return auth == WIFI_AUTH_WPA2_PSK || auth == WIFI_AUTH_WPA_WPA2_PSK ||
++           auth == WIFI_AUTH_WPA3_PSK || auth == WIFI_AUTH_WPA2_WPA3_PSK;
++  }
++
++  void scan() {
++    wifi_ap_record_t current{};
++    const bool haveCurrent = esp_wifi_sta_get_ap_info(&current) == ESP_OK;
++    count_ = next_ = 0;
++    unsigned matches = 0;
++    constexpr bool synchronous = false;
++    constexpr bool showHidden = false;
++    constexpr bool passive = false;
++    const int16_t found = WiFi.scanNetworks(synchronous, showHidden, passive, 120, 0, ssid_);
++    for (int16_t i = 0; i < found && i <= UINT8_MAX; ++i) {
++      String ssid;
++      uint8_t auth, *bssid;
++      int32_t rssi, channel;
++      if (!WiFi.getNetworkInfo(uint8_t(i), ssid, auth, rssi, bssid, channel) ||
++          ssid != ssid_ || !compatible(auth)) continue;
++      ++matches;
++      if (count_ == kAlternateLimit || (haveCurrent && !memcmp(current.bssid, bssid, 6))) continue;
++      AccessPoint &ap = candidates_[count_++];
++      memcpy(ap.bssid, bssid, sizeof(ap.bssid));
++      ap.channel = channel;
++    }
++    WiFi.scanDelete();
++    stats_.scanResult.store(found);
++    stats_.candidates.store(matches);
++    scanned_ = true;
++    lastScan_ = millis();
++  }
++
++  void tryNext() {
++    failures_ = 0;
++    offlineSince_ = millis();
++    pinned_ = next_ < count_;
++    if (pinned_) {
++      const auto &ap = candidates_[next_++];
++      stats_.switches.fetch_add(1);
++      WiFi.begin(ssid_, password_, ap.channel, ap.bssid, true);
++    } else {
++      // Restore the normal unpinned STA connection after one bounded sweep.
++      WiFi.begin(ssid_, password_);
++      lastScan_ = millis();
++    }
++  }
++
++  const char *ssid_;
++  const char *password_;
++  const IPAddress destination_;
++  WiFiRouteStats &stats_;
++  AccessPoint candidates_[kAlternateLimit]{};
++  unsigned count_ = 0;
++  unsigned next_ = 0;
++  unsigned failures_ = 0;
++  uint32_t lastScan_ = 0;
++  uint32_t offlineSince_ = 0;
++  bool scanned_ = false;
++  bool pinned_ = false;
++};

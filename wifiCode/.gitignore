@@ -1,0 +1,11 @@
+/LOCAL_SETUP.md
+/build/
+/captures/
+/pc/.venv/
+__pycache__/
+*.py[cod]
+*.key
+*.pem
+*.pfx
+*.log
+/firmware/releases/hrs-com6-wifi-v0.1.0-rc.2/HRS_COM6_WiFi_Raw_ESP32.bin
