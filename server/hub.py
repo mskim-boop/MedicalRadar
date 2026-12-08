@@ -27,6 +27,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from hub_api import Api, serve  # noqa: E402
+from hub_store import DEFAULT_DB, Store  # noqa: E402
 from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, LOCAL_PORT,  # noqa: E402
                           VITALS_HOLD, crc_line, key_bytes, read_record, record)
 
@@ -155,6 +157,7 @@ class Hub:
         self.store = store
         self.lock = threading.Lock()
         self.devices = {}
+        self.latest = {}          # serial -> last 1 Hz summary row
         self.clients = []
         self.seq = 0
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
@@ -189,8 +192,12 @@ class Hub:
             with self.lock:
                 devices = list(self.devices.values())
             rows = [row for dev in devices if (row := dev.summary(now, wall))]
+            with self.lock:
+                self.latest.update((row["serial"], row) for row in rows)
             if self.store and rows:
                 self.store.measurements(rows)
+                if wall.second % 10 == 0:
+                    self.store.touch([row["serial"] for row in rows])
             legacy = self.legacy_device()
             for row in rows:
                 if legacy is not None and row["serial"] == legacy.serial:
@@ -364,12 +371,18 @@ def build_parser():
     p.add_argument("--default-profile", type=Path)
     p.add_argument("--legacy-port", type=int, default=LOCAL_PORT)
     p.add_argument("--legacy-serial")
+    p.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite file (measurements, events, modules)")
+    p.add_argument("--api-port", type=int, default=8770, help="local JSON API for the dashboard (0 = off)")
     return p
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    hub = Hub(args.profiles, args.default_profile, args.legacy_serial)
+    store = Store(args.db)
+    hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store)
+    if args.api_port:
+        serve(Api(hub, store), args.api_port)
+        print(f"dashboard API http://127.0.0.1:{args.api_port}/api/live", flush=True)
     threading.Thread(target=hub.serve_legacy, args=(args.legacy_port,), daemon=True).start()
     try:
         hub.listen(args.bind, args.port, key_bytes(args.key_file))
