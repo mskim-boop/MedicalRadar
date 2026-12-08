@@ -7,6 +7,8 @@ the 1 Hz summary per module.
 
   python -B server/hub.py --bind 192.168.0.4 --key-file KEY --profiles DIR [--default-profile HRP2]
 
+Wireless firmware update: server/hub_ota.py (POST /api/ota).
+
 Profiles: DIR/<serial>.hrp2 (the HRP2 installed on that module), else
 --default-profile. A legacy single-module R8BR feed (USB wire 7) stays on
 socket://127.0.0.1:55012 for the existing monitor, dashboard and hr_compare;
@@ -15,6 +17,7 @@ socket://127.0.0.1:55012 for the existing monitor, dashboard and hr_compare;
 import argparse
 import hashlib
 import queue
+import select
 import socket
 import ssl
 import struct
@@ -28,6 +31,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from hub_api import Api, serve  # noqa: E402
+from hub_ota import OtaJob, check_image  # noqa: E402
 from hub_store import DEFAULT_DB, Store  # noqa: E402
 from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, LOCAL_PORT,  # noqa: E402
                           VITALS_HOLD, crc_line, key_bytes, read_record, record)
@@ -42,6 +46,54 @@ def hrp2_sha(path):
     data = Path(path).read_bytes()
     n = (44 + struct.unpack_from("<I", data, 4)[0] + 3) & ~3
     return hashlib.sha256(data[:n]).hexdigest()
+
+
+class TlsStream:
+    """One module's TLS connection, shared by its session reader and command senders.
+
+    An OpenSSL connection must not be read and written by two threads at once, so
+    every read and write takes one lock; the reader waits for data outside it.
+    """
+    POLL = 0.05
+
+    def __init__(self, tls, idle):
+        self.tls, self.idle, self.lock, self.buffer = tls, idle, threading.Lock(), bytearray()
+
+    def _recv(self):
+        self.tls.setblocking(False)
+        try:
+            return self.tls.recv(65536)
+        except (ssl.SSLWantReadError, BlockingIOError):
+            return None
+
+    def poll(self):
+        with self.lock:
+            if self.tls.pending():
+                return self._recv()
+        if not select.select([self.tls], [], [], self.POLL)[0]:
+            return None
+        with self.lock:
+            return self._recv()
+
+    def read(self, n):
+        deadline = time.monotonic() + self.idle
+        while len(self.buffer) < n:
+            chunk = self.poll()
+            if chunk == b"":
+                break
+            if chunk:
+                self.buffer += chunk
+                deadline = time.monotonic() + self.idle
+            elif time.monotonic() > deadline:
+                raise TimeoutError("The read operation timed out")
+        out = bytes(self.buffer[:n])
+        del self.buffer[:n]
+        return out
+
+    def sendall(self, data):
+        with self.lock:
+            self.tls.settimeout(5)
+            self.tls.sendall(data)
 
 
 class Device:
@@ -61,6 +113,8 @@ class Device:
         self.heart = self.breath = None
         self.heart_at = self.breath_at = self.last_frame_at = 0.0
         self.ack_waiters = []
+        self.fields = {}          # last serialStatus (part, ota, build, proto ...)
+        self.ota = None           # running OtaJob
         self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
@@ -160,6 +214,7 @@ class Hub:
         self.latest = {}          # serial -> last 1 Hz summary row
         self.clients = []
         self.seq = 0
+        self.ota_jobs = {}        # serial -> last OtaJob
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
 
     # ---- devices ----
@@ -179,6 +234,25 @@ class Hub:
             with self.lock:
                 dev = self.devices.setdefault(serial, dev)
         return dev
+
+    def start_ota(self, serial, path):
+        with self.lock:
+            dev = self.devices.get(serial)
+        if dev is None or dev.tls is None:
+            raise LookupError("module is not connected")
+        if dev.fields.get("proto") != "HRS_OTA_V1":
+            raise ValueError("the module's firmware has no wireless update yet; flash it once with a cable")
+        if dev.ota is not None:
+            raise ValueError("an update of this module is already running")
+        try:
+            data = Path(path).read_bytes()
+        except OSError as error:
+            raise ValueError(f"cannot read {path}: {error.strerror}") from None
+        check_image(data)
+        job = OtaJob(self, dev, data, Path(path).name)
+        dev.ota = self.ota_jobs[serial] = job
+        job.start()
+        return job.status()
 
     def event(self, dev, kind, detail):
         print(f"{datetime.now():%H:%M:%S} {dev.serial} {kind} {detail}", flush=True)
@@ -207,9 +281,9 @@ class Hub:
                                                f"{'낙상의심' if row['fall'] else '정상'}"))
 
     # ---- TLS side ----
-    def hello(self, tls, stream):
+    def hello(self, stream):
         """Ask the module who it is; return (serial, fields) or raise."""
-        tls.sendall(b"C:serialStatus\n")
+        stream.sendall(b"C:serialStatus\n")
         deadline = time.monotonic() + HELLO_TIMEOUT
         while time.monotonic() < deadline:
             rec = read_record(stream)
@@ -224,13 +298,14 @@ class Hub:
         raise TimeoutError("no serialStatus")
 
     def session(self, tls, address):
-        stream = tls.makefile("rb")
-        serial, fields = self.hello(tls, stream)
+        stream = TlsStream(tls, FRAME_TIMEOUT + 1)
+        serial, fields = self.hello(stream)
         dev = self.device(serial)
         with dev.send_lock:
             if dev.tls is not None:
                 raise RuntimeError(f"{serial} is already connected from {dev.address}; check duplicate serials")
-            dev.tls, dev.address, dev.mac = tls, address, fields.get("mac")
+            dev.tls, dev.address, dev.mac = stream, address, fields.get("mac")
+            dev.fields = fields
         dev.sessions += 1
         if fields.get("fall", "").isdigit():
             dev.fall_code = int(fields["fall"])
@@ -241,6 +316,8 @@ class Hub:
         if self.store:
             self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha)
         self.event(dev, "connected", address)
+        if dev.ota is not None:
+            dev.ota.on_hello(fields)
         last_seq = None
         try:
             while (rec := read_record(stream)) is not None:
@@ -258,6 +335,11 @@ class Hub:
                     dev.frames += 1
                     dev.last_frame_at = time.monotonic()
                     dev.engine_send(b"P", packet)
+                elif channel in (0, 1) and payload.startswith(b"OTA_"):
+                    if payload.startswith(b"OTA_CONFIRMED"):
+                        dev.fields = {**dev.fields, "ota": "ok"}
+                    if (job := dev.ota) is not None:
+                        job.on_record(channel, payload)
                 elif self.legacy_device() is dev:
                     self.broadcast(channel, payload)
         finally:
@@ -266,6 +348,8 @@ class Hub:
             dev.engine_send(b"G")
             dev.presence, dev.heart, dev.breath = -1, None, None
             self.event(dev, "disconnected", address)
+            if dev.ota is not None:
+                dev.ota.on_closed()
 
     def listen(self, bind, port, key):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

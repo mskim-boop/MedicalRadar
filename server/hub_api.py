@@ -1,14 +1,16 @@
 """Local JSON API of the MedicalRadar hub (127.0.0.1 only), used by the Flutter dashboard.
 
 GET  /api/health
-GET  /api/devices                      modules with assignment and online state
+GET  /api/devices                      modules with assignment, online state and firmware (slot, build)
 GET  /api/live                         latest 1 Hz row per module (bed label = "<room>-<bedNo>")
 GET  /api/history?serial=|label=&from=&to=&limit=&step=1|60   (60: per-minute means)
 GET  /api/events?serial=&from=&to=&kind=&limit=
 POST /api/assign    {"serial": "...", "room": "302", "bedNo": 1}   (room null = unassign)
 POST /api/fall-ack  {"serial": "..."}
+POST /api/ota       {"serial": "...", "path": "C:/.../firmware.bin"}   wireless firmware update (hub_ota.py)
+GET  /api/ota?serial=                  progress / result of the last update of a module
 
-POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <assign|fall-ack>".
+POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <assign|fall-ack|ota>".
 Times are local "YYYY-MM-DD HH:MM:SS".
 """
 import json
@@ -41,7 +43,8 @@ class Api:
             dev = live.get(d["serial"])
             out.append({"serial": d["serial"], "mac": d["mac"], "room": d["room"], "bedNo": d["bed_no"],
                         "label": label(d), "online": bool(dev and dev.online(now)), "lastSeen": d["last_seen"],
-                        "lastIp": d["last_ip"], "profileSha": d["profile_sha"]})
+                        "lastIp": d["last_ip"], "profileSha": d["profile_sha"],
+                        "firmware": {k: dev.fields.get(k) for k in ("part", "ota", "build", "proto")} if dev else None})
         return out
 
     def live(self):
@@ -98,6 +101,11 @@ class Api:
             start, end, limit = self.span(query)
             kind = (query.get("kind") or [None])[0]
             return self.store.events(self.serial_for(query) or None, start, end, kind, min(limit, 10000))
+        if path == "/api/ota":
+            job = self.hub.ota_jobs.get((query.get("serial") or [""])[0])
+            if job is None:
+                raise LookupError("no update of this module since the hub started")
+            return job.status()
         raise LookupError("not found")
 
     def post(self, path, body):
@@ -118,6 +126,8 @@ class Api:
                 raise LookupError("module is not connected")
             self.store.event(serial, "fall_ack", result)
             return {"ok": True, "result": result}
+        if path == "/api/ota":
+            return self.hub.start_ota(serial, str(body.get("path", "")))
         raise LookupError("not found")
 
 
@@ -152,12 +162,13 @@ def serve(api, port=8770, host="127.0.0.1"):
         def do_POST(self):
             url = urlparse(self.path)
             action = url.path.rsplit("/", 1)[-1]
+            # read the body first: answering with unread data makes Windows reset the connection
+            body = self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096))
             if (self.headers.get("X-MedicalRadar-Action") != action or
                     not self.headers.get("Content-Type", "").startswith("application/json")):
                 self.send(403, {"error": "missing X-MedicalRadar-Action or JSON content type"})
                 return
-            length = min(int(self.headers.get("Content-Length", 0)), 4096)
-            self.handle_call(lambda: api.post(url.path, json.loads(self.rfile.read(length) or b"{}")))
+            self.handle_call(lambda: api.post(url.path, json.loads(body or b"{}")))
 
     server = ThreadingHTTPServer((host, port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True, name="api").start()
