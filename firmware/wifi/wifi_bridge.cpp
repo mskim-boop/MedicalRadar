@@ -19,6 +19,18 @@
 // installed bootloader supports it, and the boot partition is pointed back at
 // the previous slot first when it does not. The USB processing app is not kept
 // on the module: flash it with a cable when USB mode is needed.
+//
+// Wi-Fi networks: the module keeps up to three networks (SSID + password) and
+// moves to the next one when a network gives no hub session for a while, so a
+// backup network can be added before the hospital changes its Wi-Fi. The hub
+// sends a new list as C:WIFI_NETS <id> <count> {<ssid b64> <password>}...
+// (password: base64, "-" for an open network, "*" to keep the password this
+// module already has for that SSID). The module reboots with the new list on
+// trial and keeps it only after it reaches the hub again within 120 s;
+// otherwise it reboots with the previous list. C:WIFI_SCAN lists the networks the module sees
+// (strongest first, one line: WIFI_SCAN n=<k> {s=<ssid b64>,r=<dBm>,c=<channel>,a=<0 open|1 secured>}...).
+// C:WIFI_STATUS reports the list
+// id, the trial outcome, the network in use and its signal.
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -43,6 +55,11 @@ constexpr uint8_t kMagic[8] = {2, 1, 4, 3, 6, 5, 8, 7};
 // install firmware that cannot confirm itself or take the next update.
 constexpr char kOtaMarker[] = "HRS_OTA_V1";
 constexpr uint32_t kTrialMs = 120000, kConfirmFrames = 50;
+constexpr char kNetsKey[] = "nets-v1", kNextKey[] = "nets-next", kNetTrialKey[] = "nets-trial",
+               kNetLastKey[] = "nets-last";
+constexpr size_t kMaxNets = 3;
+// Move to the next network after this long without Wi-Fi, or without a hub session on Wi-Fi.
+constexpr uint32_t kNetNoWifiMs = 20000, kNetNoHubMs = 60000;
 #ifdef HRS_OTA_TEST_NO_CONFIRM
 constexpr bool kConfirm = false;  // rollback test image only: never keeps itself
 #else
@@ -61,6 +78,23 @@ static_assert(sizeof(Config) == 169, "same USB configuration format as wifiCode"
 
 Config config{};
 bool configured = false;
+
+struct Net {
+    char ssid[33];
+    char password[65];  // empty: open network
+};
+struct Nets {
+    char id[9];         // set by the hub ("" for the USB-provisioned network)
+    uint8_t count;
+    Net net[kMaxNets];
+};
+Nets nets{};                         // networks in use
+std::atomic<int> netIndex{0};        // the one the sender uses now
+// Outcome of the last list change: none, trial (this boot), confirmed, reverted.
+enum class NetState : uint8_t { None, Trial, Confirmed, Reverted };
+NetState netState = NetState::None;
+char netFailed[9] = "";              // id of the last list that could not reach the hub
+const char *netNames[] = {"none", "trial", "confirmed", "reverted"};
 uint8_t *slots[kSlots];
 uint16_t slotLength[kSlots];
 QueueHandle_t freeSlots, sendSlots;
@@ -137,7 +171,7 @@ void emit(uint8_t channel, const uint8_t *data, size_t size, bool crc = false) {
 }
 void note(const char *msg) { emit(0, reinterpret_cast<const uint8_t *>(msg), strlen(msg)); }
 void reply(const char *cmd, const char *line, bool ok) {
-    char out[520];
+    char out[800];
     const int n = snprintf(out, sizeof(out), "%s\r\n%s\n%s\nmmwDemo:/>\n", cmd, line, ok ? "Done" : "Error -1");
     if (n > 0 && size_t(n) < sizeof(out)) emit(1, reinterpret_cast<const uint8_t *>(out), size_t(n));
 }
@@ -155,6 +189,209 @@ bool loadConfig() {
     Preferences p;
     return p.begin(kNamespace, true) && p.getBytesLength(kConfigKey) == sizeof(config) &&
            p.getBytes(kConfigKey, &config, sizeof(config)) == sizeof(config) && validConfig(config);
+}
+bool validNets(const Nets &v) {
+    if (v.count < 1 || v.count > kMaxNets || v.id[8]) return false;
+    for (uint8_t i = 0; i < v.count; ++i) {
+        const Net &n = v.net[i];
+        const size_t pw = strnlen(n.password, sizeof(n.password));
+        if (!n.ssid[0] || n.ssid[32] || pw == sizeof(n.password) || (pw && (pw < 8 || pw > 64))) return false;
+    }
+    return true;
+}
+bool readNets(Preferences &p, const char *key, Nets &out) {
+    return p.getBytesLength(key) == sizeof(Nets) && p.getBytes(key, &out, sizeof(Nets)) == sizeof(Nets) &&
+           validNets(out);
+}
+// The list to use this boot: a pending list on its first boot (trial), else the kept one,
+// else the network provisioned over USB.
+void loadNets() {
+    Nets kept{};
+    kept.count = 1;
+    memcpy(kept.net[0].ssid, config.ssid, sizeof(kept.net[0].ssid));
+    memcpy(kept.net[0].password, config.password, sizeof(kept.net[0].password));
+    Preferences p;
+    if (!p.begin(kNamespace, false)) {
+        nets = kept;
+        return;
+    }
+    Nets stored{}, next{};
+    if (readNets(p, kNetsKey, stored)) kept = stored;
+    const uint8_t trial = p.getUChar(kNetTrialKey, 0);
+    const bool haveNext = readNets(p, kNextKey, next);
+    if (haveNext && trial == 1) {
+        p.putUChar(kNetTrialKey, 2);  // a reset during the trial returns to the kept list
+        nets = next;
+        netState = NetState::Trial;
+        return;
+    }
+    if (haveNext || trial) {
+        if (haveNext) memcpy(netFailed, next.id, sizeof(netFailed));
+        p.remove(kNextKey);
+        p.remove(kNetTrialKey);
+        p.putString(kNetLastKey, netFailed[0] ? netFailed : "-");
+    }
+    nets = kept;
+    const String last = p.getString(kNetLastKey, "");
+    if (last.length() && last != "ok") {
+        netState = NetState::Reverted;
+        if (last != "-") strlcpy(netFailed, last.c_str(), sizeof(netFailed));
+    } else if (last == "ok") {
+        netState = NetState::Confirmed;
+    }
+}
+// Keep the trial list once the hub has been reached with it; give it up after kTrialMs.
+void netTrialStep() {
+    if (netState != NetState::Trial) return;
+    if ((session.load() & 1u) && netCommandSeen) {
+        Preferences p;
+        if (!p.begin(kNamespace, false)) return;
+        p.remove(kNextKey);  // the list is in RAM: room for it before it is written again
+        if (p.putBytes(kNetsKey, &nets, sizeof(nets)) == sizeof(nets)) {
+            p.remove(kNetTrialKey);
+            p.putString(kNetLastKey, "ok");
+            netState = NetState::Confirmed;
+            char msg[48];
+            snprintf(msg, sizeof(msg), "WIFI_NETS_CONFIRMED id=%s", nets.id);
+            note(msg);
+        }
+    } else if (millis() > kTrialMs) {
+        Preferences p;
+        if (p.begin(kNamespace, false)) {
+            p.remove(kNextKey);
+            p.remove(kNetTrialKey);
+            p.putString(kNetLastKey, nets.id[0] ? nets.id : "-");
+        }
+        esp_restart();
+    }
+}
+// Store a pending list; when the NVS is full, drop the Wi-Fi driver's own copy of the last network
+// (namespace nvs.net80211: unused here since WiFi.persistent(false), rebuilt by firmware that wants it)
+// and try once more. Settings of other firmware (eeprom, bedfall, ...) are left alone.
+bool storeNext(const Nets &next) {
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        {
+            Preferences p;
+            if (p.begin(kNamespace, false) && p.putBytes(kNextKey, &next, sizeof(next)) == sizeof(next) &&
+                p.putUChar(kNetTrialKey, 1))
+                return true;
+            p.remove(kNextKey);
+            p.remove(kNetTrialKey);
+        }
+        nvs_handle_t h;
+        if (attempt || nvs_open("nvs.net80211", NVS_READWRITE, &h) != ESP_OK) return false;
+        const esp_err_t erased = nvs_erase_all(h);
+        if (erased == ESP_OK) nvs_commit(h);
+        nvs_close(h);
+        if (erased != ESP_OK) return false;
+        note("WIFI_NETS_FREED_DRIVER_CACHE");
+    }
+    return false;
+}
+// C:WIFI_SCAN: asynchronous scan, answered from loop() when it ends.
+uint32_t scanStarted = 0;
+bool scanning = false;
+void scanCommand() {
+    if (otaActive || otaState == OtaState::Trial) return reply("WIFI_SCAN", "WIFI_SCAN_BUSY", false);
+    if (scanning) return;  // the running scan answers
+    WiFi.scanDelete();
+    // Default dwell (300 ms a channel): shorter dwells made the scan fail. The radio is away from the
+    // hub's channel for a few seconds; the hub expects that silence while it waits for the answer.
+    if (WiFi.scanNetworks(true, false) != WIFI_SCAN_RUNNING) return reply("WIFI_SCAN", "WIFI_SCAN_FAILED", false);
+    scanning = true;
+    scanStarted = millis();
+}
+void scanStep() {
+    if (!scanning) return;
+    const int16_t n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING && millis() - scanStarted < 15000) return;
+    scanning = false;
+    if (n < 0) {
+        WiFi.scanDelete();
+        return reply("WIFI_SCAN", "WIFI_SCAN_FAILED", false);
+    }
+    // strongest entry per SSID, strongest first, at most 16
+    constexpr int kMax = 16;
+    int pick[kMax], count = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!WiFi.SSID(i).length()) continue;  // hidden network
+        int same = -1;
+        for (int k = 0; k < count; ++k)
+            if (WiFi.SSID(pick[k]) == WiFi.SSID(i)) same = k;
+        if (same >= 0) {
+            if (WiFi.RSSI(i) > WiFi.RSSI(pick[same])) pick[same] = i;
+            continue;
+        }
+        if (count < kMax) pick[count++] = i;
+        else {
+            int weakest = 0;
+            for (int k = 1; k < count; ++k)
+                if (WiFi.RSSI(pick[k]) < WiFi.RSSI(pick[weakest])) weakest = k;
+            if (WiFi.RSSI(i) > WiFi.RSSI(pick[weakest])) pick[weakest] = i;
+        }
+    }
+    std::sort(pick, pick + count, [](int a, int b) { return WiFi.RSSI(a) > WiFi.RSSI(b); });
+    static char out[1600];
+    int len = snprintf(out, sizeof(out), "WIFI_SCAN\r\nWIFI_SCAN n=%d", count);
+    for (int k = 0; k < count; ++k) {
+        const String ssid = WiFi.SSID(pick[k]);
+        char b64[48];
+        size_t m = 0;
+        if (mbedtls_base64_encode(reinterpret_cast<uint8_t *>(b64), sizeof(b64), &m,
+                                  reinterpret_cast<const uint8_t *>(ssid.c_str()), ssid.length()))
+            continue;
+        b64[m] = 0;
+        len += snprintf(out + len, sizeof(out) - len, " s=%s,r=%d,c=%d,a=%d", b64, int(WiFi.RSSI(pick[k])),
+                        int(WiFi.channel(pick[k])), WiFi.encryptionType(pick[k]) == WIFI_AUTH_OPEN ? 0 : 1);
+    }
+    len += snprintf(out + len, sizeof(out) - len, "\nDone\nmmwDemo:/>\n");
+    WiFi.scanDelete();
+    if (len > 0 && size_t(len) < sizeof(out)) emit(1, reinterpret_cast<const uint8_t *>(out), size_t(len));
+}
+// C:WIFI_NETS <id> <count> {<ssid b64> <password b64 | - | *>}...
+void netsCommand(char *s) {
+    if (otaState == OtaState::Trial || otaActive) return reply("WIFI_NETS", "WIFI_NETS_BUSY", false);
+    if (netState == NetState::Trial) return reply("WIFI_NETS", "WIFI_NETS_TRIAL_PENDING", false);
+    Nets next{};
+    char *save = nullptr;
+    const char *id = strtok_r(s, " ", &save);
+    const char *count = strtok_r(nullptr, " ", &save);
+    if (!id || strlen(id) != 8 || !count || count[1] || count[0] < '1' || count[0] > '0' + int(kMaxNets))
+        return reply("WIFI_NETS", "WIFI_NETS_BAD", false);
+    for (const char *c = id; *c; ++c)
+        if (!isxdigit(uint8_t(*c))) return reply("WIFI_NETS", "WIFI_NETS_BAD", false);
+    strcpy(next.id, id);
+    next.count = uint8_t(count[0] - '0');
+    for (uint8_t i = 0; i < next.count; ++i) {
+        const char *ssid = strtok_r(nullptr, " ", &save), *pw = strtok_r(nullptr, " ", &save);
+        size_t n = 0;
+        Net &net = next.net[i];
+        if (!ssid || !pw ||
+            mbedtls_base64_decode(reinterpret_cast<uint8_t *>(net.ssid), sizeof(net.ssid) - 1, &n,
+                                  reinterpret_cast<const uint8_t *>(ssid), strlen(ssid)) || !n)
+            return reply("WIFI_NETS", "WIFI_NETS_BAD", false);
+        net.ssid[n] = 0;
+        if (!strcmp(pw, "*")) {  // keep the password this module has for that SSID
+            bool found = false;
+            for (uint8_t k = 0; k < nets.count && !found; ++k)
+                if (!strcmp(nets.net[k].ssid, net.ssid)) {
+                    memcpy(net.password, nets.net[k].password, sizeof(net.password));
+                    found = true;
+                }
+            if (!found) return reply("WIFI_NETS", "WIFI_NETS_UNKNOWN_PASSWORD", false);
+        } else if (strcmp(pw, "-")) {
+            n = 0;
+            if (mbedtls_base64_decode(reinterpret_cast<uint8_t *>(net.password), sizeof(net.password) - 1, &n,
+                                      reinterpret_cast<const uint8_t *>(pw), strlen(pw)))
+                return reply("WIFI_NETS", "WIFI_NETS_BAD", false);
+            net.password[n] = 0;
+        }
+    }
+    if (strtok_r(nullptr, " ", &save) || !validNets(next)) return reply("WIFI_NETS", "WIFI_NETS_BAD", false);
+    if (!storeNext(next)) return reply("WIFI_NETS", "WIFI_NETS_STORE_FAILED", false);
+    reply("WIFI_NETS", "WIFI_NETS_TRIAL_REBOOT", true);
+    delay(800);  // let the sender deliver the reply
+    esp_restart();
 }
 void loadSerial() {
     nvs_handle_t h;
@@ -273,6 +510,7 @@ void otaCommand(const char *s) {
         char *end = nullptr;
         const unsigned long size = strtoul(s + 12, &end, 10);
         if (otaState == OtaState::Trial) return reply("OTA_BEGIN", "OTA_TRIAL_PENDING", false);
+        if (netState == NetState::Trial) return reply("OTA_BEGIN", "OTA_WIFI_TRIAL_PENDING", false);
         if (!next || !end || *end != ' ' || !size || size > next->size || !hexDigest(end + 1, otaDigest))
             return reply("OTA_BEGIN", "OTA_BAD_REQUEST", false);
         if (esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &otaHandle) != ESP_OK)
@@ -344,22 +582,39 @@ void sender(void *) {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.setSleep(false);
-    if (config.password[0]) WiFi.setMinSecurity(WIFI_AUTH_WPA2_PSK);
-    WiFi.begin(config.ssid, config.password);
+    auto join = [](int i) {
+        const Net &n = nets.net[i];
+        WiFi.setMinSecurity(n.password[0] ? WIFI_AUTH_WPA2_PSK : WIFI_AUTH_OPEN);
+        WiFi.begin(n.ssid, n.password[0] ? n.password : nullptr);
+    };
+    join(netIndex.load());
+    uint32_t wifiSince = millis(), hubSince = millis();  // last time Wi-Fi / a hub session was up
+    auto next = [&]() {  // the next network, or the same one again when there is only one
+        netIndex.store((netIndex.load() + 1) % nets.count);
+        WiFi.disconnect();
+        join(netIndex.load());
+        wifiSince = hubSince = millis();
+    };
     const IPAddress address(config.address[0], config.address[1], config.address[2], config.address[3]);
     const uint16_t port = uint16_t(config.port[0]) | uint16_t(config.port[1]) << 8;
     WiFiClientSecure client;
     client.setPreSharedKey(kIdentity, config.key);
     client.setHandshakeTimeout(5);
     for (;;) {
-        if (WiFi.status() != WL_CONNECTED || !client.connect(address, port, 4000)) {
-            if (WiFi.status() == WL_CONNECTED) {
-                char error[64];
-                tlsError.store(client.lastError(error, sizeof(error)));
-            }
+        if (WiFi.status() != WL_CONNECTED) {
+            if (millis() - wifiSince > kNetNoWifiMs) next();
+            vTaskDelay(pdMS_TO_TICKS(500));
+            continue;
+        }
+        wifiSince = millis();
+        if (!client.connect(address, port, 4000)) {
+            char error[64];
+            tlsError.store(client.lastError(error, sizeof(error)));
+            if (millis() - hubSince > kNetNoHubMs) next();  // Wi-Fi without a route to the hub
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;
         }
+        hubSince = millis();
         tlsError.store(0);
         client.setTimeout(3);
         uint8_t i;
@@ -385,6 +640,7 @@ void sender(void *) {
             }
         }
         session.fetch_add(1);  // even: disconnected
+        hubSince = wifiSince = millis();
         client.stop();
         while (xQueueReceive(sendSlots, &i, 0) == pdTRUE) xQueueSend(freeSlots, &i, 0);
     }
@@ -526,6 +782,12 @@ void commandLine(const char *s, bool usb) {
             delay(500);
             esp_restart();
         }
+    } else if (!usb && !strcmp(s, "C:WIFI_SCAN")) {
+        scanCommand();
+    } else if (!usb && !strncmp(s, "C:WIFI_NETS ", 12)) {
+        char buf[kNetLine];
+        strlcpy(buf, s + 12, sizeof(buf));
+        netsCommand(buf);
     } else if (!strcmp(s, "C:BOOT_USB_MODE")) {
         // Both slots hold this bridge since wireless updates (A/B); USB mode needs a cable flash.
         reply("BOOT_USB_MODE", "USB_MODE_NEEDS_CABLE_FLASH", false);
@@ -557,11 +819,35 @@ void commandLine(const char *s, bool usb) {
     } else if (!strcmp(s, "C:profileStatus") || !strcmp(s, "C:WIFI_STATUS")) {
         const bool online = configured && WiFi.status() == WL_CONNECTED;
         const IPAddress ip = online ? WiFi.localIP() : IPAddress(0, 0, 0, 0);
-        char info[360];
+        char ssid[48] = "-";
+        size_t n = 0;
+        const Net &use = nets.net[netIndex.load()];
+        if (nets.count && !mbedtls_base64_encode(reinterpret_cast<uint8_t *>(ssid), sizeof(ssid), &n,
+                                                 reinterpret_cast<const uint8_t *>(use.ssid), strlen(use.ssid)))
+            ssid[n] = 0;
+        nvs_stats_t nv{};
+        nvs_get_stats(nullptr, &nv);
+        char nvsNs[160] = "";  // entries per namespace (diagnosis of a full NVS)
+        struct NsCount { char name[16]; unsigned n; } counts[10]{};
+        size_t nNs = 0;
+        for (nvs_iterator_t it = nvs_entry_find("nvs", nullptr, NVS_TYPE_ANY); it; it = nvs_entry_next(it)) {
+            nvs_entry_info_t info;
+            nvs_entry_info(it, &info);
+            size_t k = 0;
+            while (k < nNs && strcmp(counts[k].name, info.namespace_name)) ++k;
+            if (k == nNs && nNs < 10) strlcpy(counts[nNs++].name, info.namespace_name, sizeof(counts[0].name));
+            if (k < nNs) ++counts[k].n;
+        }
+        for (size_t k = 0; k < nNs; ++k) {
+            const size_t len = strlen(nvsNs);
+            snprintf(nvsNs + len, sizeof(nvsNs) - len, "%s%s:%u", k ? "," : "", counts[k].name, counts[k].n);
+        }
+        char info[640];
         snprintf(info, sizeof(info),
                  "HRS_WIFI1 state=%s radar=%s frames=%lu gaps=%lu uart_overflow=%lu sent=%lu dropped=%lu "
                  "write_errors=%lu configured=%d wifi=%d tls=%d ip=%u.%u.%u.%u rssi=%d tls_error=%d "
-                 "dram_free=%u dram_min=%u",
+                 "dram_free=%u dram_min=%u nets_id=%s nets_state=%s nets_failed=%s net=%d/%u ssid_b64=%s "
+                 "nvs_used=%u nvs_free=%u nvs_total=%u nvs_ns=%s",
                  configured ? "BRIDGE" : "WIFI_UNCONFIGURED", running ? "RUN" : "WAIT",
                  (unsigned long)radarFrames.load(), (unsigned long)radarGaps.load(),
                  (unsigned long)uartOverflow.load(), (unsigned long)sentFrames.load(),
@@ -569,7 +855,10 @@ void commandLine(const char *s, bool usb) {
                  int(online), int(session.load() & 1u), unsigned(ip[0]), unsigned(ip[1]), unsigned(ip[2]),
                  unsigned(ip[3]), online ? int(WiFi.RSSI()) : 0, tlsError.load(),
                  unsigned(heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)),
-                 unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)));
+                 unsigned(heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)),
+                 nets.id[0] ? nets.id : "-", netNames[int(netState)], netFailed[0] ? netFailed : "-",
+                 netIndex.load() + 1, unsigned(nets.count), ssid, unsigned(nv.used_entries),
+                 unsigned(nv.free_entries), unsigned(nv.total_entries), nvsNs[0] ? nvsNs : "-");
         reply(s + 2, info, true);
     } else if (*s) {
         reply("unsupported", "WIFI_BRIDGE", false);
@@ -608,6 +897,7 @@ void setup() {
     }
     loadSerial();
     configured = loadConfig();
+    if (configured) loadNets();
     const bool uart = startUart(cliPort, 115200, 10, 9, 1024) &&
                       startUart(dataPort, 921600, -1, 18, 16 * 1024);
     if (configured) xTaskCreatePinnedToCore(sender, "hrs-wifi-tx", 8192, nullptr, 2, nullptr, 0);
@@ -627,5 +917,7 @@ void loop() {
     while (xStreamBufferReceive(inbound, &c, 1, 0) == 1) feed(c, false, netCommand, netCommandSize, sizeof(netCommand));
     if (otaActive && session.load() != otaSession) otaStop();  // the hub went away mid-update
     otaTrialStep();
+    netTrialStep();
+    scanStep();
     delay(1);
 }

@@ -22,6 +22,7 @@ migrated on open after a backup copy next to it.
 import argparse
 import csv
 import hashlib
+import json
 import sqlite3
 import struct
 import threading
@@ -56,6 +57,9 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, serial TEXT NOT NULL, ts TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_serial_ts ON events (serial, ts);
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS module_wifi (
+    serial TEXT PRIMARY KEY, nets_id TEXT NOT NULL, networks TEXT NOT NULL,
+    state TEXT NOT NULL, detail TEXT, updated_at TEXT NOT NULL, applied_at TEXT);
 """
 # installation values: API name -> column
 FIELDS = {"heightCm": "height_cm", "tiltDeg": "tilt_deg", "distanceCm": "distance_cm", "mount": "mount",
@@ -184,6 +188,27 @@ class Store:
 
     def event(self, serial, kind, detail=""):
         self._write("INSERT INTO events (serial, ts, kind, detail) VALUES (?,?,?,?)", (serial, stamp(), kind, detail))
+
+    # ---- Wi-Fi networks per module (hub_wifi.py) ----
+    def wifi_get(self, serial):
+        rows = self._read("SELECT * FROM module_wifi WHERE serial=?", (serial,))
+        if not rows:
+            return None
+        r = rows[0]
+        return {"serial": r["serial"], "id": r["nets_id"], "networks": json.loads(r["networks"]),
+                "state": r["state"], "detail": r["detail"], "updatedAt": r["updated_at"],
+                "appliedAt": r["applied_at"]}
+
+    def wifi_set(self, serial, nets_id, networks):
+        """Wanted list (passwords included: None keeps the module's own) -> pending."""
+        self._write("INSERT OR REPLACE INTO module_wifi VALUES (?,?,?,?,?,?,?)",
+                    (serial, nets_id, json.dumps(networks, ensure_ascii=False), "pending", None, stamp(), None))
+
+    def wifi_mark(self, serial, nets_id, state, detail):
+        """Outcome of a list; ignored if the list was edited meanwhile."""
+        self._write("UPDATE module_wifi SET state=?, detail=?, applied_at=CASE WHEN ?='applied' THEN ? "
+                    "ELSE applied_at END WHERE serial=? AND nets_id=?",
+                    (state, detail, state, stamp(), serial, nets_id))
 
     def device_seen(self, serial, mac, ip, profile_path, profile_sha, profile_data=None):
         """A module connected; keep the HRP2 it uses and give it to its installation if that has none."""
