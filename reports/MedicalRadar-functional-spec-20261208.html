@@ -284,7 +284,7 @@
 
 <!-- ===================================================== -->
 <h2 id="s5">5. 허브 API</h2>
-<p>주소 <code>http://127.0.0.1:8770</code>. 이 PC 안에서만 접속할 수 있습니다. 시각 형식은 <code>YYYY-MM-DD HH:MM:SS</code>(현지 시각)입니다.</p>
+<p>주소 <code>http://127.0.0.1:8770</code>. 기본은 이 PC 안에서만 접속할 수 있습니다. 다른 PC의 대시보드를 쓰려면 허브를 <code>--api-bind 0.0.0.0 --api-allow 192.168.0.10</code>처럼 허용할 IP를 적어 시작하고, Windows 방화벽에서 그 IP의 TCP 8770 수신을 허용합니다. 목록에 없는 주소는 403으로 거부하며, 목록 없이 외부에 열려고 하면 허브가 시작하지 않습니다. 시각 형식은 <code>YYYY-MM-DD HH:MM:SS</code>(현지 시각)입니다.</p>
 <table>
   <tr><th>요청</th><th>설명</th></tr>
   <tr><td><code>GET /api/health</code></td><td>동작 확인, 등록 모듈 수</td></tr>
@@ -301,6 +301,7 @@
   <tr><td><code>POST /api/fall-ack</code></td><td><code>{"serial"}</code>: 보호자 확인으로 낙상의심 해제</td></tr>
   <tr><td><code>POST /api/ota</code> / <code>GET /api/ota?serial=</code></td><td>무선 업데이트 시작 / 진행 상황 조회 (6장)</td></tr>
   <tr><td><code>POST /api/ota/all</code> / <code>GET /api/ota/all</code></td><td><code>{"path"}</code>: 병원 전체 모듈을 한 대씩 차례로 업데이트 / 진행 상황 조회 (6.1)</td></tr>
+  <tr><td><code>POST /api/firmware</code></td><td>펌웨어 <code>.bin</code> 원본(<code>application/octet-stream</code>, <code>X-File-Name</code>)을 허브 PC의 DB 폴더 <code>firmware\</code>에 저장하고 <code>{"path","sha256","size"}</code>를 돌려줌. 다른 PC의 대시보드가 자기 PC의 파일로 업데이트할 때 씀</td></tr>
   <tr><td><code>POST /api/learn</code> / <code>GET /api/learn?serial=</code></td><td><code>{"serial","geometry":{"height","left","right","front","back","margin","bed_height"}}</code>(미터): 빈방 학습 시작 / 마지막 학습 결과와 지금 프로필의 침대 배치 조회 (6.2)</td></tr>
 </table>
 <div class="note">POST 요청에는 <code>Content-Type: application/json</code>과 <code>X-MedicalRadar-Action: &lt;경로 마지막 이름&gt;</code> 헤더가 있어야 합니다. 없으면 403으로 거부합니다(웹페이지에서 몰래 보내는 요청 방지). 본문은 <code>Content-Length</code>를 붙여 보내야 합니다. 길이 없이 나눠 보내는(chunked) 본문은 빈 요청으로 처리됩니다.</div>
@@ -367,7 +368,7 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>전체 설정</td><td><b>병원 이름</b>(1~30자, 상단에 표시), 심박·호흡 기준값, 층 배치, <b>실시간 레이더 데이터</b> 스위치와 허브 주소(기본 <code>http://127.0.0.1:8770</code>)</td></tr>
   <tr><td>호실 설정 (침상 톱니바퀴) · 사용자 설정</td><td>환자 이름(필수), 등록번호, 나이, 성별, 혈액형, 주요 질환, 특이사항</td></tr>
   <tr><td>호실 설정 · 배경 학습</td><td>한 화면에서 설치 순서대로: ① <b>모듈 연결</b>(현재·미설치 접속 모듈·직접 입력, 온라인 여부, 설치 일시, 설치 저장·설치 해제) ② <b>천장 설치</b> 높이(cm) ③ <b>침대 배치</b>: 레이더를 가운데 고정한 평면도에서 침대를 끌어 옮기고 모서리로 크기 조절, 여유 폭, 침대 높이(누르고 있는 동안 3D로 높이를 보여 주고 놓으면 2D로 돌아감), <b>프리셋</b>(천장 높이+침대 배치를 이름으로 저장·불러오기·삭제, 최대 50개) ④ <b>빈방 학습</b> 시작과 진행·결과 표시. 학습 중에는 창을 닫거나 저장할 수 없습니다.</td></tr>
-  <tr><td>펌웨어 업데이트 (상단 버튼)</td><td>파일 찾기(.bin) 또는 경로 붙여넣기 → 대상 모듈 수 확인 → 병원 전체 순차 업데이트(6.1). 진행 중에는 전체 진행률, 지금 업데이트 중인 모듈, 모듈별 상태(대기·업데이트 중·완료·되돌림·실패·건너뜀·시작 안 함, 버전 변화)를, 끝나면 요약과 중단 이유를 보여 줍니다.</td></tr>
+  <tr><td>펌웨어 업데이트 (상단 버튼)</td><td>파일 찾기(.bin) 또는 경로 붙여넣기(대시보드 PC의 파일, 허브로 올려 보냄) → 대상 모듈 수 확인 → 병원 전체 순차 업데이트(6.1). 진행 중에는 전체 진행률, 지금 업데이트 중인 모듈, 모듈별 상태(대기·업데이트 중·완료·되돌림·실패·건너뜀·시작 안 함, 버전 변화)를, 끝나면 요약과 중단 이유를 보여 줍니다.</td></tr>
 </table>
 
 <h3>실시간 모드 동작</h3>
@@ -440,7 +441,7 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>USB 모드</td><td>모듈에 USB 처리 펌웨어가 남지 않습니다. 필요하면 케이블로 설치해야 합니다.</td></tr>
   <tr><td>업데이트 중 측정 공백</td><td>업데이트하는 약 50초 동안 해당 침상의 측정이 끊깁니다. 병원 전체 업데이트는 한 대씩 하므로 모듈 수 × 약 1분이 걸립니다.</td></tr>
   <tr><td>병원 전체 업데이트 실기</td><td>가짜 모듈로만 검증했습니다. 실제 모듈 여러 대로는 아직 해 보지 않았습니다.</td></tr>
-  <tr><td>API 접근 범위</td><td>허브 PC 안(127.0.0.1)에서만 접속할 수 있습니다. 대시보드는 허브와 같은 PC에서 실행해야 합니다.</td></tr>
+  <tr><td>API 접근 범위</td><td>기본은 허브 PC 안에서만 접속합니다. <code>--api-allow</code>에 적은 IP의 PC에서도 대시보드를 쓸 수 있습니다. API에는 로그인이 없으므로 허용 IP는 병원 내부 PC로만 한정해야 하고, 통신은 암호화되지 않습니다(병원 내부망 전제).</td></tr>
   <tr><td>환자 엑셀</td><td>대시보드에는 <code>records/patient info.xlsx</code>가 필요합니다. Python(openpyxl)으로 만든 파일은 대시보드의 엑셀 라이브러리가 읽지 못했습니다. Excel로 만든 실제 파일이 열리는지는 아직 확인하지 않았습니다.</td></tr>
   <tr><td>침대 목록 관리 화면</td><td>침대 등록·사용 중지는 API(<code>/api/beds</code>)로만 할 수 있습니다. 대시보드는 환자 엑셀의 병실 구성을 그대로 씁니다.</td></tr>
   <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#4, jcoms_health_dash #1~#4를 기본 브랜치에 합쳤습니다.</td></tr>

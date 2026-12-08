@@ -205,7 +205,8 @@ class ApiHarness(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, json.loads(r.read())
         except urllib.error.HTTPError as e:
-            return e.code, json.loads(e.read())
+            with e:
+                return e.code, json.loads(e.read())
 
 
 class StoreApiTest(ApiHarness):
@@ -565,6 +566,71 @@ class RolloutTest(ApiHarness):
         self.assertTrue(all(m["reason"] == "offline" for m in stopped["modules"] if m["state"] == "skipped"))
         self.assertIsNone(spare.image)
         bad.finished.wait(60)
+
+
+class RemoteDashboardTest(ApiHarness):
+    """Firmware upload for dashboards on other PCs, and the API address allow-list."""
+
+    def upload(self, data, name="fw.bin", action="firmware", ctype="application/octet-stream"):
+        import json
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{self.api_port}/api/firmware", data=data)
+        req.add_header("Content-Type", ctype)
+        req.add_header("X-File-Name", name)
+        if action:
+            req.add_header("X-MedicalRadar-Action", action)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_upload_keeps_the_image_on_the_hub(self):
+        image = b"\xe9" + secrets.token_bytes(300_000) + b"HRS_OTA_V1" + secrets.token_bytes(1_000)
+        code, body = self.upload(image, name="../../evil name.bin")
+        self.assertEqual(code, 200, body)
+        saved = Path(body["path"])
+        self.assertEqual(saved.parent, Path(self.tmp.name) / "firmware")   # never outside, whatever the name
+        self.assertEqual(saved.read_bytes(), image)
+        self.assertEqual((body["size"], body["sha256"]), (len(image), hashlib.sha256(image).hexdigest()))
+        self.assertEqual(self.upload(image)[1]["sha256"], body["sha256"])
+        self.assertEqual(self.upload(b"\xe9" + bytes(5000))[0], 400)              # no HRS_OTA_V1 marker
+        self.assertEqual(self.upload(image, action=None)[0], 403)
+        self.assertEqual(self.upload(image, ctype="application/json")[0], 403)
+        # the saved path is what /api/ota/all takes (no modules here, so it stops at that check)
+        code, body = self.call("/api/ota/all", {"path": str(saved)}, "all")
+        self.assertEqual((code, body["error"]), (400, "no modules are registered in the hub yet"))
+
+    def test_other_pcs_need_to_be_allowed(self):
+        from hub_api import Api, serve
+        with self.assertRaises(ValueError):
+            serve(Api(self.hub, self.store), 0, "0.0.0.0")                  # open to the LAN without a list
+        try:
+            lan = socket.gethostbyname(socket.gethostname())
+        except OSError:
+            lan = None
+        if not lan or lan.startswith("127."):
+            self.skipTest("no LAN address on this PC")
+        import json
+        import urllib.request
+
+        def health(server):
+            url = f"http://{lan}:{server.server_address[1]}/api/health"
+            try:
+                with urllib.request.urlopen(url, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                with e:
+                    json.loads(e.read())
+                    return e.code
+        for allow, expected in ((["192.0.2.99"], 403), ([lan], 200)):
+            server = serve(Api(self.hub, self.store), 0, "0.0.0.0", allow)
+            try:
+                self.assertEqual(health(server), expected, allow)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 class LearnTest(ApiHarness):
