@@ -102,8 +102,11 @@ class Store:
     # ---- migration from the first layout ----
     def _migrate_v1(self):
         backup = self.path.with_name(f"{self.path.stem}.v1-backup-{datetime.now():%Y%m%d-%H%M%S}{self.path.suffix}")
-        with sqlite3.connect(backup) as target:
+        target = sqlite3.connect(backup)
+        try:
             self.db.backup(target)
+        finally:
+            target.close()          # a with-block only commits; the file would stay open
         db = self.db
         # new tables first: executescript() would commit an open transaction
         db.executescript(SCHEMA.replace("CREATE TABLE IF NOT EXISTS devices", "CREATE TABLE IF NOT EXISTS devices_v2"))

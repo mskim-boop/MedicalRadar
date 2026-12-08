@@ -300,8 +300,10 @@
   <tr><td><code>POST /api/assign</code></td><td>이전 방식 호환: 설치값 없이 설치. <code>room: null</code>이면 설치 종료</td></tr>
   <tr><td><code>POST /api/fall-ack</code></td><td><code>{"serial"}</code>: 보호자 확인으로 낙상의심 해제</td></tr>
   <tr><td><code>POST /api/ota</code> / <code>GET /api/ota?serial=</code></td><td>무선 업데이트 시작 / 진행 상황 조회 (6장)</td></tr>
+  <tr><td><code>POST /api/ota/all</code> / <code>GET /api/ota/all</code></td><td><code>{"path"}</code>: 병원 전체 모듈을 한 대씩 차례로 업데이트 / 진행 상황 조회 (6.1)</td></tr>
+  <tr><td><code>POST /api/learn</code> / <code>GET /api/learn?serial=</code></td><td><code>{"serial","geometry":{"height","left","right","front","back","margin","bed_height"}}</code>(미터): 빈방 학습 시작 / 마지막 학습 결과와 지금 프로필의 침대 배치 조회 (6.2)</td></tr>
 </table>
-<div class="note">POST 요청에는 <code>Content-Type: application/json</code>과 <code>X-MedicalRadar-Action: &lt;경로 마지막 이름&gt;</code> 헤더가 있어야 합니다. 없으면 403으로 거부합니다(웹페이지에서 몰래 보내는 요청 방지).</div>
+<div class="note">POST 요청에는 <code>Content-Type: application/json</code>과 <code>X-MedicalRadar-Action: &lt;경로 마지막 이름&gt;</code> 헤더가 있어야 합니다. 없으면 403으로 거부합니다(웹페이지에서 몰래 보내는 요청 방지). 본문은 <code>Content-Length</code>를 붙여 보내야 합니다. 길이 없이 나눠 보내는(chunked) 본문은 빈 요청으로 처리됩니다.</div>
 
 <!-- ===================================================== -->
 <h2 id="s6">6. 무선 펌웨어 업데이트</h2>
@@ -329,6 +331,28 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>보안</td><td>측정 데이터와 같은 TLS‑PSK 연결로만 받습니다. USB 명령으로는 업데이트할 수 없습니다.</td></tr>
 </table>
 
+<h3>6.1 병원 전체 업데이트</h3>
+<p>대시보드의 <b>펌웨어 업데이트</b> 버튼(또는 <code>POST /api/ota/all</code>)으로 허브에 등록된 모든 모듈을 업데이트합니다(<code>server/hub_rollout.py</code>).</p>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>순서</td><td>침대(호실·번호) 순, 미설치 모듈은 마지막. <b>한 번에 한 대</b>만 업데이트하므로 다른 침대는 계속 측정합니다.</td></tr>
+  <tr><td>건너뜀</td><td>연결 안 됨(<code>offline</code>), 무선 업데이트 미지원(<code>no_wireless_update</code>), 학습·업데이트 중(<code>busy</code>)</td></tr>
+  <tr><td>중단</td><td>한 대라도 실패하거나 이전 펌웨어로 돌아가면 그 자리에서 멈춥니다. 남은 모듈은 손대지 않습니다(<code>not_started</code>). 파일이 펌웨어가 아니면 시작 전에 거부합니다.</td></tr>
+  <tr><td>모듈 상태</td><td><code>pending</code> → <code>updating</code> → <code>confirmed</code> | <code>rolled_back</code> | <code>failed</code>, 또는 <code>skipped</code> / <code>not_started</code></td></tr>
+  <tr><td>전체 상태</td><td><code>running</code> → <code>done</code> | <code>stopped</code> | <code>failed</code>. 한 번에 하나만 실행합니다. 대시보드를 닫아도 허브에서 계속되고, 다시 열면 진행 상황을 이어서 보여 줍니다(허브를 다시 시작하면 기록은 사라짐).</td></tr>
+</table>
+
+<h3>6.2 빈방 학습</h3>
+<p>대시보드 호실 설정의 <b>배경 학습</b> 탭(또는 <code>POST /api/learn</code>)에서 모듈을 떼지 않고 Wi‑Fi로 학습합니다(<code>server/hub_learn.py</code>).</p>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>조건</td><td>모듈이 접속해 있고 침대에 설치되어 있어야 하며, 업데이트·학습 중이 아니어야 합니다.</td></tr>
+  <tr><td>절차</td><td>준비 8초(80프레임, 사람이 감지 구역에서 나감) → 빈방 10초(100프레임) 기록 → GUI와 같은 방식(<code>installation_setup.py</code>)으로 학습 → 같은 침대·같은 설치값에 새 프로필로 <b>새 설치 기록</b>을 만들고 모듈을 다시 접속시켜 바로 새 프로필로 계산</td></tr>
+  <tr><td>침대 배치</td><td>천장 설치 전용(기울기 −90° 고정). 레이더 높이, 침대 왼쪽·오른쪽·앞·뒤, 여유 폭, 침대 높이(미터). 보내지 않은 값은 지금 프로필 값을 씁니다.</td></tr>
+  <tr><td>실패</td><td>프레임이 빠지거나(번호 끊김, CRC 오류) 모듈 연결이 끊기면 실패로 끝나고 기존 프로필은 그대로입니다.</td></tr>
+  <tr><td>기록</td><td>DB 폴더 <code>learn/&lt;시리얼&gt;_&lt;시각&gt;/</code>에 원신호(<code>uart.bin</code>), 프레임 시각, 학습 프로필, 결과를 남깁니다. 이벤트 <code>learn_started</code>, <code>learned</code>, <code>learn_failed</code>.</td></tr>
+</table>
+
 <!-- ===================================================== -->
 <h2 id="s7">7. 대시보드 (jcoms_health_dash)</h2>
 <p>Windows 앱 <code>rhc_monitor_v2.exe</code>입니다. 환자 정보는 앱 폴더의 <code>records/patient info.xlsx</code>(병실별 시트)에서 읽습니다.</p>
@@ -340,8 +364,10 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>최근 알림 / 알림 패널</td><td>위험·주의 발생 기록과 "조치완료" 처리</td></tr>
   <tr><td>통계</td><td>침상별 심박·호흡 통계. 실시간 모드에서는 허브 DB의 최근 30일 이력(1분 단위)을 사용</td></tr>
   <tr><td>기록</td><td>침상별 측정 기록</td></tr>
-  <tr><td>전체 설정</td><td>심박·호흡 기준값, 층 배치, <b>실시간 레이더 데이터</b> 스위치와 허브 주소(기본 <code>http://127.0.0.1:8770</code>)</td></tr>
-  <tr><td>환자 등록 (침상 톱니바퀴)</td><td>환자 정보, <b>모듈 시리얼</b>, <b>설치 정보</b> 입력: 설치 높이, 기울기, 침대와 거리, 설치 방식(벽/천장/스탠드/기타), 설치 위치, 설치자, 설치 메모. 아직 설치되지 않은 접속 모듈 목록도 보여 줍니다. 현재 설치 시각이 표시되고, 값을 바꾸면 새 설치 기록으로 저장됩니다.</td></tr>
+  <tr><td>전체 설정</td><td><b>병원 이름</b>(1~30자, 상단에 표시), 심박·호흡 기준값, 층 배치, <b>실시간 레이더 데이터</b> 스위치와 허브 주소(기본 <code>http://127.0.0.1:8770</code>)</td></tr>
+  <tr><td>호실 설정 (침상 톱니바퀴) · 사용자 설정</td><td>환자 이름(필수), 등록번호, 나이, 성별, 혈액형, 주요 질환, 특이사항</td></tr>
+  <tr><td>호실 설정 · 배경 학습</td><td>한 화면에서 설치 순서대로: ① <b>모듈 연결</b>(현재·미설치 접속 모듈·직접 입력, 온라인 여부, 설치 일시, 설치 저장·설치 해제) ② <b>천장 설치</b> 높이(cm) ③ <b>침대 배치</b>: 레이더를 가운데 고정한 평면도에서 침대를 끌어 옮기고 모서리로 크기 조절, 여유 폭, 침대 높이(누르고 있는 동안 3D로 높이를 보여 주고 놓으면 2D로 돌아감), <b>프리셋</b>(천장 높이+침대 배치를 이름으로 저장·불러오기·삭제, 최대 50개) ④ <b>빈방 학습</b> 시작과 진행·결과 표시. 학습 중에는 창을 닫거나 저장할 수 없습니다.</td></tr>
+  <tr><td>펌웨어 업데이트 (상단 버튼)</td><td>파일 찾기(.bin) 또는 경로 붙여넣기 → 대상 모듈 수 확인 → 병원 전체 순차 업데이트(6.1). 진행 중에는 전체 진행률, 지금 업데이트 중인 모듈, 모듈별 상태(대기·업데이트 중·완료·되돌림·실패·건너뜀·시작 안 함, 버전 변화)를, 끝나면 요약과 중단 이유를 보여 줍니다.</td></tr>
 </table>
 
 <h3>실시간 모드 동작</h3>
@@ -352,6 +378,9 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td class="id">D‑03</td><td>모듈 배정</td><td>등록 창에서 저장하면 <code>/api/install</code>로 설치값과 함께 설치합니다. 시리얼을 비우면 <code>/api/uninstall</code>로 설치를 종료합니다. 모듈과 설치값이 그대로면 아무것도 보내지 않습니다. 모듈 목록은 약 10초마다 새로 고칩니다.</td></tr>
   <tr><td class="id">D‑04</td><td>DB 이력 사용</td><td>침상마다 30일 이력을 한 번 불러오고, 그 뒤의 실시간 1초 값은 1분 행으로 묶어 이어 붙입니다.</td></tr>
   <tr><td class="id">D‑05</td><td>재생(데모) 모드</td><td>스위치를 끄면 기존 CSV 재생 방식으로 동작합니다.</td></tr>
+  <tr><td class="id">D‑06</td><td>빈방 학습</td><td><code>/api/learn</code>으로 시작하고 1초마다 진행 상황을 읽습니다. 설치 정보를 바꾸고 저장하지 않았으면 먼저 저장하도록 안내합니다.</td></tr>
+  <tr><td class="id">D‑07</td><td>병원 전체 펌웨어 업데이트</td><td><code>/api/ota/all</code>로 시작하고 진행 중에는 1초마다 상태를 읽습니다. 진행 중에는 새 업데이트를 시작할 수 없습니다.</td></tr>
+  <tr><td class="id">D‑08</td><td>허브 오류 안내</td><td>허브의 거부 사유(모듈 끊김, 미설치, 학습·업데이트 중, 잘못된 펌웨어 파일 등)를 한국어 문장으로 보여 줍니다.</td></tr>
 </table>
 
 <h3>상태 표시 규칙</h3>
@@ -392,7 +421,10 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>무선 업데이트 (가짜 모듈)</td><td>확정, 복귀, 거부 조건 (<code>OtaTest</code>)</td><td class="ok">통과 (테스트 5개, 3회 연속)</td></tr>
   <tr><td>무선 업데이트 (COM3 실기)</td><td>907 KB 이미지 전송</td><td class="ok">52초 만에 확정</td></tr>
   <tr><td>자동 복귀 (COM3 실기)</td><td>확정하지 않는 시험 이미지</td><td class="ok">120초 뒤 이전 칸으로 복귀</td></tr>
-  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정</td><td class="ok">21개 통과, 실기값 표시·경보 확인</td></tr>
+  <tr><td>빈방 학습 (가짜 모듈)</td><td>정상 학습·새 프로필 적용·재접속, 거부 조건, 연결 끊김 실패 (<code>LearnTest</code>)</td><td class="ok">통과</td></tr>
+  <tr><td>빈방 학습 (COM3 실기)</td><td>대시보드 배경 학습 탭에서 302‑1, 천장 290 cm</td><td class="ok">2회 모두 180프레임 무누락, 새 프로필로 즉시 계산</td></tr>
+  <tr><td>병원 전체 업데이트 (가짜 모듈)</td><td>순차 확정·미지원 건너뜀·끊김 건너뜀·복귀 시 중단 (<code>RolloutTest</code>)</td><td class="ok">통과 (허브 테스트 10개)</td></tr>
+  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">50개 통과, 실기값 표시·경보·학습 확인</td></tr>
   <tr><td>심박 정확도 (Garmin 대비)</td><td>1,015초 비교</td><td class="tbd">평균 92.3%, HRS가 약 5.9 BPM 낮음, r = 0.009</td></tr>
 </table>
 
@@ -404,13 +436,14 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>실기 다중 모듈</td><td>실제 모듈은 COM3 한 대로만 확인했습니다. 여러 대 동시 동작은 시뮬레이션으로만 검증했습니다.</td></tr>
   <tr><td>"조치완료"와 낙상 해제</td><td>대시보드의 "조치완료"는 모듈의 낙상의심 상태를 해제하지 않습니다. 허브 API(<code>/api/fall-ack</code>)는 준비되어 있고, 연결만 남았습니다.</td></tr>
   <tr><td>암호화 키</td><td>모든 모듈이 같은 TLS 키를 씁니다. 모듈별 키는 미구현입니다.</td></tr>
-  <tr><td>새 모듈 추가</td><td>설치한 방에서 빈방학습을 해야 합니다. 프로필은 <code>POST /api/install</code>의 <code>profilePath</code>로 DB에 넣거나, <code>profiles/&lt;시리얼&gt;.hrp2</code>에 두면 됩니다. 대시보드 등록 창에서는 아직 프로필 파일을 고를 수 없습니다. 첫 무선 업데이트 펌웨어는 케이블로 한 번 설치해야 합니다.</td></tr>
+  <tr><td>새 모듈 추가</td><td>설치한 방에서 빈방학습을 해야 합니다. 대시보드 호실 설정의 배경 학습 탭에서 할 수 있습니다(6.2). 기존 프로필 파일은 <code>POST /api/install</code>의 <code>profilePath</code>로 넣거나 <code>profiles/&lt;시리얼&gt;.hrp2</code>에 두면 됩니다. 첫 무선 업데이트 펌웨어는 케이블로 한 번 설치해야 합니다.</td></tr>
   <tr><td>USB 모드</td><td>모듈에 USB 처리 펌웨어가 남지 않습니다. 필요하면 케이블로 설치해야 합니다.</td></tr>
-  <tr><td>업데이트 중 측정 공백</td><td>업데이트하는 약 50초 동안 해당 침상의 측정이 끊깁니다.</td></tr>
+  <tr><td>업데이트 중 측정 공백</td><td>업데이트하는 약 50초 동안 해당 침상의 측정이 끊깁니다. 병원 전체 업데이트는 한 대씩 하므로 모듈 수 × 약 1분이 걸립니다.</td></tr>
+  <tr><td>병원 전체 업데이트 실기</td><td>가짜 모듈로만 검증했습니다. 실제 모듈 여러 대로는 아직 해 보지 않았습니다.</td></tr>
   <tr><td>API 접근 범위</td><td>허브 PC 안(127.0.0.1)에서만 접속할 수 있습니다. 대시보드는 허브와 같은 PC에서 실행해야 합니다.</td></tr>
   <tr><td>환자 엑셀</td><td>대시보드에는 <code>records/patient info.xlsx</code>가 필요합니다. Python(openpyxl)으로 만든 파일은 대시보드의 엑셀 라이브러리가 읽지 못했습니다. Excel로 만든 실제 파일이 열리는지는 아직 확인하지 않았습니다.</td></tr>
   <tr><td>침대 목록 관리 화면</td><td>침대 등록·사용 중지는 API(<code>/api/beds</code>)로만 할 수 있습니다. 대시보드는 환자 엑셀의 병실 구성을 그대로 씁니다.</td></tr>
-  <tr><td>코드 반영</td><td>PR 6개가 열려 있고 아직 합쳐지지 않았습니다: MedicalRadar #1~#3, jcoms_health_dash #1~#3.</td></tr>
+  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#4, jcoms_health_dash #1~#4를 기본 브랜치에 합쳤습니다.</td></tr>
 </table>
 
 <footer>MedicalRadar 기능정의서 · 2026‑12‑08 · 저장소: github.com/mskim-boop/MedicalRadar, github.com/mskim-boop/jcoms_health_dash</footer>

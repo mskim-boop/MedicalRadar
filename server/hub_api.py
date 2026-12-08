@@ -17,10 +17,18 @@ POST /api/assign     {"serial", "room", "bedNo"}   install without values (room 
 POST /api/fall-ack   {"serial": "..."}
 POST /api/ota        {"serial": "...", "path": "C:/.../firmware.bin"}   wireless firmware update (hub_ota.py)
 GET  /api/ota?serial=                  progress / result of the last update of a module
+POST /api/ota/all    {"path": "C:/.../firmware.bin"}   update every module of the hospital, one after another,
+                      stopping at the first failure or roll-back (hub_rollout.py)
+GET  /api/ota/all                      progress / result of the last hospital-wide update
+POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4, "right": 0.4, "front": -1,
+                      "back": 1, "margin": 0.8, "bed_height": 0.3}}   empty-room learning (hub_learn.py);
+                      geometry in metres, omitted values from the current profile
+GET  /api/learn?serial=                last learning run of the module and the current profile's geometry
 
 POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>".
 Times are local "YYYY-MM-DD HH:MM:SS".
 """
+import contextlib
 import json
 import re
 import threading
@@ -30,6 +38,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from hub_learn import GEOMETRY, geometry_of
 from hub_store import FIELDS, MOUNTS, hrp2_sha
 
 SERIAL = re.compile(r"^HRS-(\d{4}-\d{4}|[0-9A-F]{6})$")
@@ -201,11 +210,27 @@ class Api:
             start, end, limit = self.span(query)
             kind = (query.get("kind") or [None])[0]
             return self.store.events(self.serial_for(query) or None, start, end, kind, min(limit, 10000))
+        if path == "/api/ota/all":
+            if self.hub.rollout is None:
+                raise LookupError("no hospital-wide update since the hub started")
+            return self.hub.rollout.status()
         if path == "/api/ota":
             job = self.hub.ota_jobs.get((query.get("serial") or [""])[0])
             if job is None:
                 raise LookupError("no update of this module since the hub started")
             return job.status()
+        if path == "/api/learn":
+            serial = (query.get("serial") or [""])[0]
+            job = self.hub.learn_jobs.get(serial)
+            with self.hub.lock:
+                dev = self.hub.devices.get(serial)
+            geometry = None
+            if dev is not None:
+                with contextlib.suppress(ValueError):
+                    geometry = geometry_of(dev.profile_data)
+            if dev is None and job is None:
+                raise LookupError("module has not connected since the hub started")
+            return {"job": job.status() if job else None, "geometry": geometry}
         raise LookupError("not found")
 
     def post(self, path, body):
@@ -221,6 +246,8 @@ class Api:
             bed_id = self.store.save_bed(room, bed, floor, body.get("ward"), None if active is None else int(bool(active)),
                                          body.get("note"))
             return {"ok": True, "id": bed_id}
+        if path == "/api/ota/all":
+            return self.hub.start_rollout(str(body.get("path", "")))
         serial = serial_of(body)
         if path == "/api/install":
             room, bed = bed_of(body)
@@ -253,6 +280,13 @@ class Api:
             return {"ok": True, "result": result}
         if path == "/api/ota":
             return self.hub.start_ota(serial, str(body.get("path", "")))
+        if path == "/api/learn":
+            geometry = body.get("geometry") or {}
+            if not isinstance(geometry, dict) or set(geometry) - set(GEOMETRY) or any(
+                    isinstance(v, bool) or not isinstance(v, (int, float)) or not -20 <= v <= 20
+                    for v in geometry.values()):
+                raise ValueError(f"geometry: numbers in metres for {', '.join(GEOMETRY)}")
+            return self.hub.start_learn(serial, {k: float(v) for k, v in geometry.items()})
         raise LookupError("not found")
 
 

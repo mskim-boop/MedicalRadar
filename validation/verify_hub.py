@@ -503,5 +503,147 @@ class InstallationTest(ApiHarness):
         reopened.close()
 
 
+class RolloutTest(ApiHarness):
+    """Hospital-wide update through POST /api/ota/all: one module after another, stop at a failure."""
+
+    def rollout(self, image, name="fw.bin"):
+        path = Path(self.tmp.name) / name
+        path.write_bytes(image)
+        return self.call("/api/ota/all", {"path": str(path)}, "all")
+
+    def finish(self, timeout=120):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self.call("/api/ota/all")[1]
+            if status.get("state") != "running":
+                return status
+            time.sleep(0.2)
+        self.fail("rollout did not finish")
+
+    def test_update_every_module_then_stop_at_a_roll_back(self):
+        image = b"\xe9" + secrets.token_bytes(20_000) + b"HRS_OTA_V1" + secrets.token_bytes(3_000)
+        frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 3
+        self.assertEqual(self.call("/api/ota/all")[0], 404)
+        self.assertEqual(self.rollout(image)[0], 400)                 # no modules registered yet
+        first = OtaFakeModule(self.port, self.key, "HRS-2026-0021", frames)
+        plain = FakeModule(self.port, self.key, "HRS-2026-0022", packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 4,
+                           fps=20)
+        last = OtaFakeModule(self.port, self.key, "HRS-2026-0023", frames)
+        for m in (first, plain, last):
+            m.start()
+            OtaTest.wait_connected(self, m.serial)
+        self.assertEqual(self.rollout(b"\xe9" + bytes(5000))[0], 400)   # refused before any module is touched
+        self.assertEqual(self.call("/api/ota/all", {"path": "x"}, None)[0], 403)
+        code, started = self.rollout(image)
+        self.assertEqual(code, 200, started)
+        self.assertEqual(self.rollout(image)[0], 400)                   # one rollout at a time
+        done = self.finish()
+        states = {m["serial"]: (m["state"], m["reason"]) for m in done["modules"]}
+        self.assertEqual(done["state"], "done", done)
+        self.assertEqual(states, {"HRS-2026-0021": ("confirmed", None),
+                                  "HRS-2026-0022": ("skipped", "no_wireless_update"),
+                                  "HRS-2026-0023": ("confirmed", None)})
+        self.assertEqual((first.image, last.image), (image, image))
+        self.assertEqual(done["counts"], {"confirmed": 2, "skipped": 1})
+        for m in (first, last):
+            m.finished.wait(60)
+        plain.closed.wait(60)
+
+        # the modules above are offline now; a roll-back stops the rollout before the next module
+        bad = OtaFakeModule(self.port, self.key, "HRS-2026-0029", frames, outcome="rollback")
+        spare = OtaFakeModule(self.port, self.key, "HRS-2026-0030", frames)
+        for m in (bad, spare):
+            m.start()
+            OtaTest.wait_connected(self, m.serial)
+        self.assertEqual(self.rollout(image)[0], 200)
+        stopped = self.finish()
+        states = {m["serial"]: m["state"] for m in stopped["modules"]}
+        self.assertEqual(stopped["state"], "stopped", stopped)
+        self.assertEqual(states, {"HRS-2026-0021": "skipped", "HRS-2026-0022": "skipped",
+                                  "HRS-2026-0023": "skipped", "HRS-2026-0029": "rolled_back",
+                                  "HRS-2026-0030": "not_started"})
+        self.assertTrue(all(m["reason"] == "offline" for m in stopped["modules"] if m["state"] == "skipped"))
+        self.assertIsNone(spare.image)
+        bad.finished.wait(60)
+
+
+class LearnTest(ApiHarness):
+    """Empty-room learning over Wi-Fi: record on the hub, learn, keep the HRP2 as a new installation."""
+
+    def wait_connected(self, serial):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            dev = self.hub.devices.get(serial)
+            if dev is not None and dev.tls is not None and dev.frames:
+                return dev
+            time.sleep(.05)
+        self.fail(f"{serial} did not connect")
+
+    def wait_job(self, serial, seconds):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            code, body = self.call(f"/api/learn?serial={serial}")
+            self.assertEqual(code, 200, body)
+            if body["job"] and not body["job"]["running"]:
+                return body["job"]
+            time.sleep(.5)
+        self.fail("learning did not finish")
+
+    def test_learn_empty_room_and_use_the_new_profile(self):
+        serial = "HRS-2026-0041"
+        self.assertEqual(self.call("/api/learn", {"serial": serial}, "learn")[0], 404)         # not connected
+        empty = packets(SAMPLES / "01_empty" / "uart.bin")
+        module = FakeModule(self.port, self.key, serial, empty, fps=10)
+        module.start()
+        dev = self.wait_connected(serial)
+        self.assertEqual(self.call("/api/learn", {"serial": serial}, "learn")[0], 400)         # not installed
+        code, body = self.call("/api/install", {"serial": serial, "room": "403", "bedNo": 1, "heightCm": 290,
+                                                "mount": "ceiling"}, "install")
+        self.assertEqual(code, 200, body)
+        old_sha = dev.profile_sha
+        code, body = self.call(f"/api/learn?serial={serial}")
+        self.assertEqual((body["job"], body["geometry"]["height"]), (None, 2.9))                 # from the profile
+        self.assertEqual(self.call("/api/learn", {"serial": serial, "geometry": {"tilt": 1}}, "learn")[0], 400)
+        self.assertEqual(self.call("/api/learn", {"serial": serial, "geometry": {"height": True}}, "learn")[0], 400)
+        code, body = self.call("/api/learn", {"serial": serial, "geometry": {"height": 2.9, "margin": .8}}, "learn")
+        self.assertEqual(code, 200, body)
+        self.assertEqual((body["state"], body["totalFrames"]), ("preparing", 180))
+        self.assertEqual(self.call("/api/learn", {"serial": serial}, "learn")[0], 400)         # already running
+        job = self.wait_job(serial, 60)
+        self.assertEqual(job["state"], "done", job)
+        result = job["result"]
+        self.assertEqual(result["frames"], 180)
+        self.assertNotEqual(result["profileSha"], old_sha)
+        [current] = self.call(f"/api/installations?serial={serial}&current=1")[1]
+        self.assertEqual((current["label"], current["heightCm"], current["mount"], current["profileSha"]),
+                         ("403-1", 290, "ceiling", result["profileSha"]))                     # same values, new profile
+        self.assertEqual(self.hub.profile_for(serial).read_bytes()[:44], (self.store.path.parent / "learn" /
+                         result["session"] / "learned.hrp2").read_bytes()[:44])
+        kinds = [e["kind"] for e in self.call(f"/api/events?serial={serial}&from=2026-01-01")[1]]
+        self.assertIn("learn_started", kinds)
+        self.assertIn("learned", kinds)
+        self.assertTrue(result["reconnected"])
+        module.closed.wait(10)                                    # the hub dropped the session ...
+        again = FakeModule(self.port, self.key, serial, empty[:30], fps=20)
+        again.start()                                             # ... and the reconnect runs the new profile
+        self.assertEqual(self.wait_connected(serial).profile_sha, result["profileSha"])
+        self.assertIn("profile_changed", [e["kind"] for e in
+                                          self.call(f"/api/events?serial={serial}&from=2026-01-01")[1]])
+        again.join(10)
+
+    def test_learning_fails_when_the_module_disconnects(self):
+        serial = "HRS-2026-0042"
+        self.call("/api/install", {"serial": serial, "room": "403", "bedNo": 2}, "install")
+        module = FakeModule(self.port, self.key, serial, packets(SAMPLES / "01_empty" / "uart.bin")[:60], fps=10)
+        module.start()
+        self.wait_connected(serial)
+        self.assertEqual(self.call("/api/learn", {"serial": serial}, "learn")[0], 200)
+        job = self.wait_job(serial, 30)
+        self.assertEqual(job["state"], "failed")
+        self.assertIn("연결이 끊겼습니다", job["error"])
+        self.assertEqual(len(self.call(f"/api/installations?serial={serial}")[1]), 1)           # nothing installed
+        self.assertIsNone(self.hub.devices[serial].learn)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

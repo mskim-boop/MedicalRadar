@@ -109,6 +109,7 @@ class Device:
         self.ack_waiters = []
         self.fields = {}          # last serialStatus (part, ota, build, proto ...)
         self.ota = None           # running OtaJob
+        self.learn = None         # running LearnJob (empty-room learning)
         self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
@@ -209,6 +210,8 @@ class Hub:
         self.clients = []
         self.seq = 0
         self.ota_jobs = {}        # serial -> last OtaJob
+        self.learn_jobs = {}      # serial -> last LearnJob
+        self.rollout = None       # last hospital-wide update (hub_rollout.py)
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
 
     # ---- devices ----
@@ -269,6 +272,8 @@ class Hub:
             raise ValueError("the module's firmware has no wireless update yet; flash it once with a cable")
         if dev.ota is not None:
             raise ValueError("an update of this module is already running")
+        if dev.learn is not None:
+            raise ValueError("empty-room learning of this module is running")
         try:
             data = Path(path).read_bytes()
         except OSError as error:
@@ -276,6 +281,39 @@ class Hub:
         check_image(data)
         job = OtaJob(self, dev, data, Path(path).name)
         dev.ota = self.ota_jobs[serial] = job
+        job.start()
+        return job.status()
+
+    def start_rollout(self, path):
+        """Update every module the hub knows, one after another (hub_rollout.py)."""
+        from hub_rollout import Rollout
+        if self.store is None:
+            raise ValueError("the hub runs without a database; update the modules one by one")
+        with self.lock:
+            if self.rollout is not None and self.rollout.running:
+                raise ValueError("a hospital-wide update is already running")
+        rollout = Rollout(self, self.store, path)
+        with self.lock:
+            self.rollout = rollout
+        rollout.start()
+        return rollout.status()
+
+    def start_learn(self, serial, geometry=None):
+        """Empty-room learning of an installed, connected module (hub_learn.py)."""
+        from hub_learn import LearnJob, geometry_of
+        with self.lock:
+            dev = self.devices.get(serial)
+        if dev is None or dev.tls is None:
+            raise LookupError("module is not connected")
+        if dev.ota is not None or dev.learn is not None:
+            raise ValueError("an update or a learning run of this module is already running")
+        current = self.store.installations(serial=serial, current=True) if self.store else []
+        if not current:
+            raise ValueError("install the module on a bed first")
+        values = {**geometry_of(dev.profile_data), **(geometry or {})}
+        job = LearnJob(self, dev, values, current[0], self.store.path.parent / "learn")
+        dev.learn = self.learn_jobs[serial] = job
+        self.event(dev, "learn_started", " ".join(f"{k}={v:g}" for k, v in values.items()))
         job.start()
         return job.status()
 
@@ -350,16 +388,22 @@ class Hub:
                 if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
                     dev.gaps += 1
                     dev.engine_send(b"G")
+                    if (job := dev.learn) is not None:
+                        job.on_gap()
                 last_seq = seq
                 if channel == 3:
                     packet, crc = payload[:-4], struct.unpack("<I", payload[-4:])[0]
                     if zlib.crc32(packet) != crc:
                         dev.crc_errors += 1
                         dev.engine_send(b"G")
+                        if (job := dev.learn) is not None:
+                            job.on_gap()
                         continue
                     dev.frames += 1
                     dev.last_frame_at = time.monotonic()
                     dev.engine_send(b"P", packet)
+                    if (job := dev.learn) is not None:
+                        job.on_packet(packet)
                 elif channel in (0, 1) and payload.startswith(b"OTA_"):
                     if payload.startswith(b"OTA_CONFIRMED"):
                         dev.fields = {**dev.fields, "ota": "ok"}
@@ -375,6 +419,8 @@ class Hub:
             self.event(dev, "disconnected", address)
             if dev.ota is not None:
                 dev.ota.on_closed()
+            if (job := dev.learn) is not None:
+                job.on_closed()
 
     def listen(self, bind, port, key):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
