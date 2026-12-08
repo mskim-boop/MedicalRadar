@@ -15,7 +15,6 @@ socket://127.0.0.1:55012 for the existing monitor, dashboard and hr_compare;
 --legacy-serial picks the module (default: the first one connected).
 """
 import argparse
-import hashlib
 import queue
 import select
 import socket
@@ -32,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from hub_api import Api, serve  # noqa: E402
 from hub_ota import OtaJob, check_image  # noqa: E402
-from hub_store import DEFAULT_DB, Store  # noqa: E402
+from hub_store import DEFAULT_DB, Store, hrp2_sha  # noqa: E402
 from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, LOCAL_PORT,  # noqa: E402
                           VITALS_HOLD, crc_line, key_bytes, read_record, record)
 
@@ -40,12 +39,6 @@ FRAME_TIMEOUT = 2.0      # radar runs at 10 frames/s
 HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
 PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}
 CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "departure", 5: "manual"}
-
-
-def hrp2_sha(path):
-    data = Path(path).read_bytes()
-    n = (44 + struct.unpack_from("<I", data, 4)[0] + 3) & ~3
-    return hashlib.sha256(data[:n]).hexdigest()
 
 
 class TlsStream:
@@ -101,7 +94,8 @@ class Device:
 
     def __init__(self, hub, serial, profile):
         self.hub, self.serial, self.profile = hub, serial, Path(profile)
-        self.profile_sha = hrp2_sha(profile)
+        self.profile_data = self.profile.read_bytes()
+        self.profile_sha = hrp2_sha(self.profile_data)
         self.engine_lock = threading.Lock()
         self.send_lock = threading.Lock()
         self.tls = None
@@ -115,6 +109,7 @@ class Device:
         self.ack_waiters = []
         self.fields = {}          # last serialStatus (part, ota, build, proto ...)
         self.ota = None           # running OtaJob
+        self.learn = None         # running LearnJob (empty-room learning)
         self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
@@ -215,25 +210,58 @@ class Hub:
         self.clients = []
         self.seq = 0
         self.ota_jobs = {}        # serial -> last OtaJob
+        self.learn_jobs = {}      # serial -> last LearnJob
+        self.rollout = None       # last hospital-wide update (hub_rollout.py)
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
 
     # ---- devices ----
     def profile_for(self, serial):
+        """HRP2 for a module: its installation's profile in the DB, else DIR/<serial>.hrp2, else the default."""
+        found = self.store.installation_profile(serial) if hasattr(self.store, "installation_profile") else None
+        if found:
+            sha, data = found
+            cache = self.store.path.parent / "profile-cache" / f"{sha}.hrp2"   # the engine reads a file
+            if not cache.is_file():
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(data)
+            return cache
         if self.profiles and (self.profiles / f"{serial}.hrp2").is_file():
             return self.profiles / f"{serial}.hrp2"
         return self.default_profile
 
     def device(self, serial):
+        """The module's Device; a disconnected one is rebuilt when its profile changed (new installation)."""
+        profile = self.profile_for(serial)
+        if profile is None:
+            raise RuntimeError(f"{serial}: no HRP2 profile (install one, or {self.profiles}/{serial}.hrp2)")
         with self.lock:
             dev = self.devices.get(serial)
+        if dev is not None and dev.tls is None and dev.ota is None and dev.profile_sha != hrp2_sha(profile.read_bytes()):
+            self.event(dev, "profile_changed", f"{dev.profile_sha[:16]} -> {profile.name}")
+            dev.close()
+            with self.lock:
+                self.devices.pop(serial, None)
+            dev = None
         if dev is None:
-            profile = self.profile_for(serial)
-            if profile is None:
-                raise RuntimeError(f"{serial}: no HRP2 profile ({self.profiles}/{serial}.hrp2)")
             dev = Device(self, serial, profile)
             with self.lock:
                 dev = self.devices.setdefault(serial, dev)
         return dev
+
+    def refresh_profile(self, serial):
+        """After a new installation profile: drop the module's session so it reconnects with that profile."""
+        with self.lock:
+            dev = self.devices.get(serial)
+        if dev is None or dev.tls is None or dev.ota is not None:
+            return False
+        found = self.store.installation_profile(serial) if hasattr(self.store, "installation_profile") else None
+        if not found or found[0] == dev.profile_sha:
+            return False
+        try:
+            dev.tls.tls.shutdown(socket.SHUT_RDWR)   # the module reconnects within ~2 s
+        except OSError:
+            pass
+        return True
 
     def start_ota(self, serial, path):
         with self.lock:
@@ -244,6 +272,8 @@ class Hub:
             raise ValueError("the module's firmware has no wireless update yet; flash it once with a cable")
         if dev.ota is not None:
             raise ValueError("an update of this module is already running")
+        if dev.learn is not None:
+            raise ValueError("empty-room learning of this module is running")
         try:
             data = Path(path).read_bytes()
         except OSError as error:
@@ -251,6 +281,39 @@ class Hub:
         check_image(data)
         job = OtaJob(self, dev, data, Path(path).name)
         dev.ota = self.ota_jobs[serial] = job
+        job.start()
+        return job.status()
+
+    def start_rollout(self, path):
+        """Update every module the hub knows, one after another (hub_rollout.py)."""
+        from hub_rollout import Rollout
+        if self.store is None:
+            raise ValueError("the hub runs without a database; update the modules one by one")
+        with self.lock:
+            if self.rollout is not None and self.rollout.running:
+                raise ValueError("a hospital-wide update is already running")
+        rollout = Rollout(self, self.store, path)
+        with self.lock:
+            self.rollout = rollout
+        rollout.start()
+        return rollout.status()
+
+    def start_learn(self, serial, geometry=None):
+        """Empty-room learning of an installed, connected module (hub_learn.py)."""
+        from hub_learn import LearnJob, geometry_of
+        with self.lock:
+            dev = self.devices.get(serial)
+        if dev is None or dev.tls is None:
+            raise LookupError("module is not connected")
+        if dev.ota is not None or dev.learn is not None:
+            raise ValueError("an update or a learning run of this module is already running")
+        current = self.store.installations(serial=serial, current=True) if self.store else []
+        if not current:
+            raise ValueError("install the module on a bed first")
+        values = {**geometry_of(dev.profile_data), **(geometry or {})}
+        job = LearnJob(self, dev, values, current[0], self.store.path.parent / "learn")
+        dev.learn = self.learn_jobs[serial] = job
+        self.event(dev, "learn_started", " ".join(f"{k}={v:g}" for k, v in values.items()))
         job.start()
         return job.status()
 
@@ -314,7 +377,7 @@ class Hub:
         if self.legacy_serial is None:
             self.legacy_serial = serial
         if self.store:
-            self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha)
+            self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha, dev.profile_data)
         self.event(dev, "connected", address)
         if dev.ota is not None:
             dev.ota.on_hello(fields)
@@ -325,16 +388,22 @@ class Hub:
                 if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
                     dev.gaps += 1
                     dev.engine_send(b"G")
+                    if (job := dev.learn) is not None:
+                        job.on_gap()
                 last_seq = seq
                 if channel == 3:
                     packet, crc = payload[:-4], struct.unpack("<I", payload[-4:])[0]
                     if zlib.crc32(packet) != crc:
                         dev.crc_errors += 1
                         dev.engine_send(b"G")
+                        if (job := dev.learn) is not None:
+                            job.on_gap()
                         continue
                     dev.frames += 1
                     dev.last_frame_at = time.monotonic()
                     dev.engine_send(b"P", packet)
+                    if (job := dev.learn) is not None:
+                        job.on_packet(packet)
                 elif channel in (0, 1) and payload.startswith(b"OTA_"):
                     if payload.startswith(b"OTA_CONFIRMED"):
                         dev.fields = {**dev.fields, "ota": "ok"}
@@ -350,6 +419,8 @@ class Hub:
             self.event(dev, "disconnected", address)
             if dev.ota is not None:
                 dev.ota.on_closed()
+            if (job := dev.learn) is not None:
+                job.on_closed()
 
     def listen(self, bind, port, key):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

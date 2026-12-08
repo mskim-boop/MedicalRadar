@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MedicalRadar 기능정의서</title>
+<style>
+  :root {
+    --ink: #1d2433; --muted: #5b6475; --line: #d9dee8; --soft: #f4f6fa;
+    --accent: #2f55d4; --red: #c62828; --orange: #b76e00; --green: #2e7d32; --gray: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--ink); background: #fff;
+    font: 15px/1.65 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 32px 80px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.5px; }
+  h2 {
+    font-size: 21px; margin: 52px 0 14px; padding-bottom: 8px;
+    border-bottom: 2px solid var(--ink); letter-spacing: -0.3px;
+  }
+  h3 { font-size: 16.5px; margin: 28px 0 8px; }
+  p { margin: 8px 0; }
+  .meta { color: var(--muted); font-size: 14px; }
+  .lead { font-size: 16px; margin-top: 18px; }
+  code { font: 13px/1.4 Consolas, "D2Coding", monospace; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0 8px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; white-space: nowrap; }
+  td.id { white-space: nowrap; font-weight: 600; color: var(--accent); }
+  .toc { background: var(--soft); border-radius: 10px; padding: 14px 22px; margin-top: 26px; columns: 2; font-size: 14.5px; }
+  .toc a { color: var(--ink); text-decoration: none; }
+  .toc a:hover { color: var(--accent); }
+  .toc ol { margin: 0; padding-left: 18px; }
+  .note { border-left: 4px solid var(--accent); background: #f2f5ff; padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 14px 0; }
+  .warn { border-left-color: var(--orange); background: #fff7ea; }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 18px 0 8px; flex-wrap: wrap; }
+  .node { flex: 1 1 160px; border: 1.5px solid var(--ink); border-radius: 10px; padding: 12px 12px; background: #fff; font-size: 13.5px; }
+  .node b { display: block; font-size: 14.5px; margin-bottom: 4px; }
+  .arrow { flex: 0 0 64px; display: flex; flex-direction: column; justify-content: center; align-items: center; color: var(--muted); font-size: 11.5px; text-align: center; }
+  .arrow::before { content: "→"; font-size: 22px; color: var(--ink); line-height: 1; }
+  .pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: #fff; }
+  .p-red { background: var(--red); } .p-orange { background: var(--orange); } .p-green { background: var(--green); } .p-gray { background: var(--gray); }
+  .ok { color: var(--green); font-weight: 600; } .no { color: var(--red); font-weight: 600; } .tbd { color: var(--orange); font-weight: 600; }
+  footer { margin-top: 60px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
+  @media print {
+    main { padding: 0; max-width: none; } h2 { break-after: avoid; } table, .flow, .note { break-inside: avoid; }
+    .toc { columns: 2; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>MedicalRadar 기능정의서</h1>
+<p class="meta">기준일 2026-12-08 · 대상: 현재 동작하는 기능 (MedicalRadar PR #1~#3, jcoms_health_dash PR #1~#3 기준)</p>
+<p class="lead">병실 침상에 설치한 비접촉 레이더 모듈(HRS)로 환자의 <b>재실 여부, 심박, 호흡, 낙상 의심</b>을 측정하고, 여러 모듈의 결과를 PC 한 대에서 모아 저장하고 대시보드로 보여 주는 시스템입니다.</p>
+
+<nav class="toc">
+<ol>
+  <li><a href="#s1">시스템 개요</a></li>
+  <li><a href="#s2">레이더 모듈 펌웨어</a></li>
+  <li><a href="#s3">허브 (PC 서버)</a></li>
+  <li><a href="#s4">데이터 저장</a></li>
+  <li><a href="#s5">허브 API</a></li>
+  <li><a href="#s6">무선 펌웨어 업데이트</a></li>
+  <li><a href="#s7">대시보드</a></li>
+  <li><a href="#s8">Garmin 심박 비교 도구</a></li>
+  <li><a href="#s9">검증 현황</a></li>
+  <li><a href="#s10">제약과 미구현 항목</a></li>
+</ol>
+</nav>
+
+<!-- ===================================================== -->
+<h2 id="s1">1. 시스템 개요</h2>
+
+<div class="flow">
+  <div class="node"><b>HRS 모듈 (여러 대)</b>TI 레이더 + ESP32<br>레이더 프레임을 그대로 전송<br>초당 10프레임</div>
+  <div class="arrow">Wi‑Fi<br>TLS‑PSK</div>
+  <div class="node"><b>허브 (PC)</b>모듈마다 계산 엔진 1개<br>재실·심박·호흡·낙상 판정<br>1초 요약</div>
+  <div class="arrow">저장</div>
+  <div class="node"><b>SQLite DB</b>모듈·1초 측정값<br>이벤트·빈방학습 이력</div>
+  <div class="arrow">HTTP<br>JSON</div>
+  <div class="node"><b>대시보드 (Windows 앱)</b>병상 카드·경보<br>통계·기록<br>모듈 배정</div>
+</div>
+
+<table>
+  <tr><th>구성 요소</th><th>위치</th><th>역할</th></tr>
+  <tr><td>모듈 Wi‑Fi 펌웨어</td><td><code>firmware/wifi/wifi_bridge.cpp</code></td><td>레이더를 기동하고, 프레임을 허브로 보내고, 허브 명령과 무선 업데이트를 받음</td></tr>
+  <tr><td>계산 엔진</td><td><code>firmware/gui_parity/live.cpp</code> → <code>hrs-wifi-engine.exe</code></td><td>기존 USB 펌웨어와 같은 알고리즘을 PC에서 실행</td></tr>
+  <tr><td>허브</td><td><code>server/hub.py</code></td><td>다중 모듈 접속, 모듈별 엔진, 1초 요약, 저장, API</td></tr>
+  <tr><td>저장소 / API</td><td><code>server/hub_store.py</code>, <code>server/hub_api.py</code></td><td>SQLite 저장, 대시보드용 JSON API</td></tr>
+  <tr><td>무선 업데이트</td><td><code>server/hub_ota.py</code></td><td>모듈 펌웨어 A/B 업데이트와 자동 복귀</td></tr>
+  <tr><td>대시보드</td><td><code>jcoms_health_dash</code> (Flutter, Windows)</td><td>병상 화면, 경보, 통계·기록, 모듈 배정</td></tr>
+  <tr><td>심박 비교 도구</td><td><code>server/hr_compare.py</code></td><td>HRS 심박과 Garmin 심박계 비교, 결과 저장</td></tr>
+</table>
+
+<div class="note">심박·호흡·낙상 계산은 모듈이 아니라 <b>PC의 엔진</b>이 합니다. 알고리즘을 고칠 때는 PC 프로그램만 다시 빌드하면 되고, 모듈 펌웨어는 바꿀 필요가 없습니다.</div>
+
+<h3>용어</h3>
+<table>
+  <tr><th>용어</th><th>뜻</th></tr>
+  <tr><td>시리얼</td><td>모듈 고유 번호. 형식 <code>HRS-YYYY-NNNN</code> (예: <code>HRS-2026-0001</code>). 모듈 NVS에 저장</td></tr>
+  <tr><td>HRP2 프로필</td><td>그 방의 빈방학습 결과(설치값). 모듈마다 <code>profiles/&lt;시리얼&gt;.hrp2</code></td></tr>
+  <tr><td>침상 라벨</td><td><code>&lt;병실&gt;-&lt;침상번호&gt;</code> (예: <code>302-1</code>)</td></tr>
+  <tr><td>슬롯 (app0 / app1)</td><td>모듈 플래시의 펌웨어 칸 두 개. 칸 하나는 1.875 MB</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s2">2. 레이더 모듈 펌웨어 (Wi‑Fi 모드)</h2>
+<p>대상: COM3 모듈 (ESP32‑PICO‑D4, 4 MB 플래시, MAC 4C7525DA887C).</p>
+
+<table>
+  <tr><th>ID</th><th>기능</th><th>내용</th></tr>
+  <tr><td class="id">M‑01</td><td>레이더 자동 기동</td><td>전원을 켜면 TI 레이더를 고정 센서 프로필로 설정하고 시작합니다. 실패하면 <code>PRODUCT_AUTOSTART_FAILED</code>를 알립니다.</td></tr>
+  <tr><td class="id">M‑02</td><td>프레임 전송</td><td>완전한 TI 패킷만 골라 R8BR 채널 3 + CRC32로 허브에 보냅니다. 초당 10프레임입니다.<br>암호화: TLS 1.2, <code>PSK-AES128-GCM-SHA256</code>, identity <code>hrs-com3-v1</code>. 끊기면 2초마다 재접속합니다.</td></tr>
+  <tr><td class="id">M‑03</td><td>Wi‑Fi 설정</td><td>USB로 <code>WIFI_CONFIG:&lt;base64&gt;</code>를 보내면 SSID, 비밀번호, PC IP·포트, 64자리 PSK를 저장하고 재부팅합니다. 설정 도구: <code>wifi_gateway.py provision</code>.</td></tr>
+  <tr><td class="id">M‑04</td><td>시리얼 관리</td><td><code>C:SET_SERIAL HRS-YYYY-NNNN</code>로 저장하고, <code>C:serialStatus</code>로 조회합니다. 조회 결과: 시리얼, MAC, 낙상 상태, 실행 중인 칸, 업데이트 상태, 빌드.</td></tr>
+  <tr><td class="id">M‑05</td><td>낙상 상태 보존</td><td>허브가 보낸 <code>C:SET_FALL 0~5</code>를 NVS에 저장합니다. 재부팅하거나 재접속해도 낙상의심 상태가 이어집니다.</td></tr>
+  <tr><td class="id">M‑06</td><td>상태 진단</td><td><code>C:WIFI_STATUS</code>: 프레임 수, 누락, 전송·버림, 쓰기 오류, IP, RSSI, TLS 오류, 남은 메모리.</td></tr>
+  <tr><td class="id">M‑07</td><td>무선 업데이트</td><td>6장 참고.</td></tr>
+</table>
+
+<div class="note warn">두 슬롯 모두 Wi‑Fi 펌웨어를 담기 때문에(A/B 방식) USB 처리용 펌웨어는 모듈에 남지 않습니다. <code>C:BOOT_USB_MODE</code>를 보내면 "케이블로 설치 필요"라고 답합니다. USB 모드가 필요하면 케이블로 설치해야 합니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s3">3. 허브 (PC 서버)</h2>
+<pre><code>python -B server/hub.py --bind 192.168.0.4 --key-file C:\Users\JCOMS_Lab2\MedicalRadar_backups\com3-wifi.key</code></pre>
+<p>기본 포트: 모듈 접속 <code>55011</code>, 대시보드 API <code>8770</code>, 기존 단일 모듈 출력 <code>55012</code>.</p>
+
+<table>
+  <tr><th>ID</th><th>기능</th><th>내용</th></tr>
+  <tr><td class="id">H‑01</td><td>다중 모듈 접속</td><td>모듈이 접속하면 <code>C:serialStatus</code>로 시리얼을 확인합니다. 5초 안에 응답이 없으면 연결을 끊습니다. 같은 시리얼이 이미 접속해 있으면 새 접속을 거부합니다(중복 시리얼 방지).</td></tr>
+  <tr><td class="id">H‑02</td><td>모듈별 엔진</td><td>시리얼마다 계산 엔진을 하나씩 띄웁니다. 프로필은 현재 설치에 지정된 DB 프로필을 쓰고, 없으면 <code>profiles/&lt;시리얼&gt;.hrp2</code>, 그다음 <code>--default-profile</code> 순으로 씁니다(4.4). 셋 다 없으면 접속을 거부합니다.</td></tr>
+  <tr><td class="id">H‑03</td><td>재실 판정</td><td>재실 / 공실 / 판정중.</td></tr>
+  <tr><td class="id">H‑04</td><td>심박·호흡</td><td>엔진 값을 0.1 단위로 냅니다. 마지막 값은 10초 동안 유지하고, 공실이면 값을 내지 않습니다.</td></tr>
+  <tr><td class="id">H‑05</td><td>낙상의심</td><td>엔진이 낙상의심을 감지하면 해제될 때까지 유지합니다(래치). 해제 사유: 재실 감지, 바닥 변동이 0.25 dB 미만으로 2초 유지, 퇴실, 보호자 확인(<code>/api/fall-ack</code>). 상태가 바뀌면 이벤트로 기록하고 모듈 NVS에도 반영합니다.</td></tr>
+  <tr><td class="id">H‑06</td><td>1초 요약</td><td>매초 모듈별로 날짜, 시각, 시리얼, 재실, 심박, 호흡, 낙상을 만들어 DB에 저장합니다. 2초 동안 프레임이 오지 않으면 요약을 멈춰서, 전원이 꺼진 모듈의 값이 남지 않게 합니다.</td></tr>
+  <tr><td class="id">H‑07</td><td>연결 품질 처리</td><td>순번이 빠지거나 CRC 오류가 나면 엔진에 "끊김"을 알려 잘못 이어 붙이지 않게 합니다.</td></tr>
+  <tr><td class="id">H‑08</td><td>기존 프로그램 호환</td><td><code>socket://127.0.0.1:55012</code>로 기존 USB와 같은 형식(wire 7)을 내보냅니다. 기존 모니터, 대시보드, hr_compare가 그대로 동작합니다. 대상은 처음 접속한 모듈이고, <code>--legacy-serial</code>로 바꿀 수 있습니다.</td></tr>
+  <tr><td class="id">H‑09</td><td>이벤트 기록</td><td>접속, 끊김, 낙상의심, 낙상 해제, 보호자 확인, 설치·설치 종료, 프로필 변경, 업데이트 시작·확정·복귀·실패 (4.6).</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s4">4. 데이터 저장</h2>
+<p>파일: <code>C:\Users\JCOMS_Lab2\MedicalRadar_backups\medicalradar.db</code> (SQLite, WAL 모드, 스키마 버전 2). 허브만 이 파일에 씁니다. 시각은 모두 현지 시각 문자열 <code>YYYY-MM-DD HH:MM:SS</code>입니다. 자동 삭제 정책은 없습니다.</p>
+
+<div class="note"><b>원칙:</b> 침대와 설치 정보는 DB가 관리합니다. 모듈에는 시리얼, Wi‑Fi·암호화 키, 낙상 상태만 둡니다.<br>
+측정값은 모듈 시리얼로 쌓습니다. <b>침대별 이력은 설치 기간을 기준으로 계산</b>하기 때문에, 모듈을 바꿔 끼워도 그 침대의 기록이 이어집니다.</div>
+
+<table>
+  <tr><th>테이블</th><th>내용</th><th>쌓이는 단위</th></tr>
+  <tr><td><code>devices</code></td><td>모듈 정보 (MAC, 마지막 IP, 지금 쓰는 프로필)</td><td>모듈 1개당 1행</td></tr>
+  <tr><td><code>beds</code></td><td>침대 (병실, 침상 번호, 층, 병동, 사용 여부)</td><td>침대 1개당 1행</td></tr>
+  <tr><td><code>installations</code></td><td>어느 모듈을 어느 침대에 언제부터 언제까지 설치했는지와 설치값</td><td>설치·교체·값 변경마다 1행</td></tr>
+  <tr><td><code>profiles</code></td><td>빈방학습 프로필(HRP2) 파일</td><td>프로필 1개당 1행</td></tr>
+  <tr><td><code>measurements</code></td><td>1초 측정값</td><td>모듈별 1초 1행</td></tr>
+  <tr><td><code>events</code></td><td>접속, 낙상, 설치, 업데이트 등의 사건</td><td>발생할 때마다</td></tr>
+</table>
+
+<h3>4.1 devices — 모듈</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th><th>예</th></tr>
+  <tr><td><code>serial</code></td><td>TEXT, 기본키</td><td>모듈 시리얼</td><td><code>HRS-2026-0001</code></td></tr>
+  <tr><td><code>mac</code></td><td>TEXT</td><td>모듈 MAC 주소. 접속할 때 갱신</td><td><code>4C7525DA887C</code></td></tr>
+  <tr><td><code>last_ip</code></td><td>TEXT</td><td>마지막 접속 IP</td><td><code>192.168.0.9</code></td></tr>
+  <tr><td><code>profile_path</code></td><td>TEXT</td><td>계산 엔진이 지금 읽는 HRP2 파일 경로</td><td><code>…\profile-cache\55f38f67….hrp2</code></td></tr>
+  <tr><td><code>profile_sha</code></td><td>TEXT</td><td>그 HRP2의 SHA‑256</td><td><code>55f38f67…</code></td></tr>
+  <tr><td><code>first_seen</code></td><td>TEXT</td><td>처음 등록된 시각</td><td><code>2026-12-07 15:18:00</code></td></tr>
+  <tr><td><code>last_seen</code></td><td>TEXT</td><td>마지막으로 데이터를 받은 시각. 접속할 때와 데이터를 받는 동안 10초마다 갱신</td><td><code>2026-12-08 11:06:52</code></td></tr>
+</table>
+
+<h3>4.2 beds — 침대</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th><th>예</th></tr>
+  <tr><td><code>id</code></td><td>INTEGER, 기본키</td><td>침대 번호 (자동 증가)</td><td><code>1</code></td></tr>
+  <tr><td><code>room</code></td><td>TEXT, 필수</td><td>병실</td><td><code>302</code></td></tr>
+  <tr><td><code>bed_no</code></td><td>INTEGER, 필수</td><td>침상 번호 (1~99)</td><td><code>1</code></td></tr>
+  <tr><td><code>floor</code></td><td>INTEGER</td><td>층</td><td><code>3</code></td></tr>
+  <tr><td><code>ward</code></td><td>TEXT</td><td>병동</td><td><code>3병동</code></td></tr>
+  <tr><td><code>active</code></td><td>INTEGER, 필수</td><td>사용 중이면 1. 0으로 바꾸면 그 침대의 설치가 종료됨</td><td><code>1</code></td></tr>
+  <tr><td><code>note</code></td><td>TEXT</td><td>침대 메모</td><td></td></tr>
+  <tr><td><code>created</code></td><td>TEXT, 필수</td><td>등록 시각</td><td><code>2026-12-08 11:06:48</code></td></tr>
+</table>
+<p>제약: (<code>room</code>, <code>bed_no</code>)는 중복될 수 없습니다. 침대는 <code>POST /api/beds</code>로 등록하거나, 처음 설치할 때 자동으로 만들어집니다.</p>
+
+<h3>4.3 installations — 설치 이력</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th><th>예</th></tr>
+  <tr><td><code>id</code></td><td>INTEGER, 기본키</td><td>설치 번호 (자동 증가)</td><td><code>2</code></td></tr>
+  <tr><td><code>serial</code></td><td>TEXT, 필수</td><td>설치한 모듈 → <code>devices.serial</code></td><td><code>HRS-2026-0001</code></td></tr>
+  <tr><td><code>bed_id</code></td><td>INTEGER, 필수</td><td>설치한 침대 → <code>beds.id</code></td><td><code>1</code></td></tr>
+  <tr><td><code>installed_at</code></td><td>TEXT, 필수</td><td>설치 시작 시각</td><td><code>2026-12-08 11:20:00</code></td></tr>
+  <tr><td><code>removed_at</code></td><td>TEXT</td><td>설치 종료 시각. 비어 있으면 지금 설치 중</td><td></td></tr>
+  <tr><td><code>height_cm</code></td><td>REAL</td><td>설치 높이 (cm, 0~1000)</td><td><code>210</code></td></tr>
+  <tr><td><code>tilt_deg</code></td><td>REAL</td><td>기울기 (°, −90~90, 아래쪽이 −)</td><td><code>-30</code></td></tr>
+  <tr><td><code>distance_cm</code></td><td>REAL</td><td>침대와의 거리 (cm, 0~2000)</td><td><code>150</code></td></tr>
+  <tr><td><code>mount</code></td><td>TEXT</td><td>설치 방식: <code>wall</code>(벽) · <code>ceiling</code>(천장) · <code>stand</code>(스탠드) · <code>other</code>(기타)</td><td><code>wall</code></td></tr>
+  <tr><td><code>position</code></td><td>TEXT</td><td>설치 위치 설명</td><td><code>침대 머리맡 벽</code></td></tr>
+  <tr><td><code>profile_sha</code></td><td>TEXT</td><td>이 설치에서 쓰는 빈방학습 프로필 → <code>profiles.sha</code></td><td><code>55f38f67…</code></td></tr>
+  <tr><td><code>installer</code></td><td>TEXT</td><td>설치자</td><td></td></tr>
+  <tr><td><code>note</code></td><td>TEXT</td><td>설치 메모</td><td></td></tr>
+</table>
+<p>제약: 모듈 하나는 동시에 한 곳에만, 침대 하나에는 동시에 모듈 하나만 설치될 수 있습니다(<code>removed_at</code>이 비어 있는 행 기준). 새로 설치하면 그 모듈의 이전 설치와 그 침대의 이전 설치가 자동으로 종료됩니다. 설치값만 바꿔도 새 행이 생겨서, 값이 언제 바뀌었는지 남습니다.</p>
+
+<h3>4.4 profiles — 빈방학습 프로필</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th></tr>
+  <tr><td><code>sha</code></td><td>TEXT, 기본키</td><td>HRP2 SHA‑256 (헤더와 데이터)</td></tr>
+  <tr><td><code>data</code></td><td>BLOB, 필수</td><td>HRP2 파일 내용 (약 128 KB)</td></tr>
+  <tr><td><code>serial</code></td><td>TEXT</td><td>학습한 모듈</td></tr>
+  <tr><td><code>source_path</code></td><td>TEXT</td><td>가져온 파일 경로</td></tr>
+  <tr><td><code>first_seen</code></td><td>TEXT, 필수</td><td>DB에 들어온 시각</td></tr>
+</table>
+<p>계산 엔진이 쓰는 프로필은 다음 순서로 정합니다.</p>
+<ol>
+  <li>현재 설치에 지정된 프로필(DB). 엔진이 읽을 수 있게 <code>profile-cache\&lt;sha&gt;.hrp2</code> 파일로 꺼내 씁니다.</li>
+  <li>없으면 <code>profiles\&lt;시리얼&gt;.hrp2</code> 파일. 이 파일을 쓰면 DB에 넣고 현재 설치에도 연결합니다.</li>
+  <li>그것도 없으면 허브의 기본 프로필.</li>
+</ol>
+<p>설치할 때 새 프로필을 지정했는데 모듈이 접속 중이면, 허브가 연결을 한 번 끊습니다. 모듈이 약 2초 뒤 다시 접속하면 새 프로필이 적용됩니다.</p>
+
+<h3>4.5 measurements — 1초 측정값</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th><th>예</th></tr>
+  <tr><td><code>serial</code></td><td>TEXT, 필수</td><td>모듈 시리얼</td><td><code>HRS-2026-0001</code></td></tr>
+  <tr><td><code>ts</code></td><td>TEXT, 필수</td><td>측정 시각(초 단위)</td><td><code>2026-12-07 15:52:31</code></td></tr>
+  <tr><td><code>presence</code></td><td>TEXT, 필수</td><td><code>재실</code> · <code>공실</code> · <code>판정중</code></td><td><code>재실</code></td></tr>
+  <tr><td><code>heart</code></td><td>REAL</td><td>심박(BPM, 소수 1자리). 공실이거나 최근 10초 안에 측정값이 없으면 비어 있음</td><td><code>63.7</code></td></tr>
+  <tr><td><code>breath</code></td><td>REAL</td><td>호흡(회/분, 소수 1자리). 비어 있는 조건은 심박과 같음</td><td><code>11.5</code></td></tr>
+  <tr><td><code>fall</code></td><td>INTEGER, 필수</td><td>낙상의심이면 <code>1</code>, 아니면 <code>0</code></td><td><code>0</code></td></tr>
+</table>
+<p>기본키: (<code>serial</code>, <code>ts</code>). 모듈이 끊기거나 프레임이 2초 이상 오지 않으면 행이 쌓이지 않습니다. 빈 시간은 "측정 없음"으로 해석하면 됩니다.<br>
+침대별 조회(<code>/api/history?label=</code>)는 그 침대의 설치 기간마다 그때 설치된 모듈의 행을 이어 붙입니다. 행마다 어느 모듈이 쟀는지(<code>serial</code>)도 함께 나옵니다.<br>
+용량: 한 행이 약 66바이트입니다. 모듈 1대가 하루 약 5.7 MB, 1년 약 2 GB입니다. 대략적인 추정치입니다.</p>
+
+<h3>4.6 events — 사건 기록</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th></tr>
+  <tr><td><code>id</code></td><td>INTEGER, 기본키</td><td>일련번호 (자동 증가)</td></tr>
+  <tr><td><code>serial</code></td><td>TEXT, 필수</td><td>모듈 시리얼</td></tr>
+  <tr><td><code>ts</code></td><td>TEXT, 필수</td><td>발생 시각</td></tr>
+  <tr><td><code>kind</code></td><td>TEXT, 필수</td><td>사건 종류 (아래 표)</td></tr>
+  <tr><td><code>detail</code></td><td>TEXT</td><td>사건별 상세 내용</td></tr>
+</table>
+<p>인덱스: (<code>serial</code>, <code>ts</code>), (<code>ts</code>).</p>
+<table>
+  <tr><th><code>kind</code></th><th>언제</th><th><code>detail</code> 내용</th><th>예</th></tr>
+  <tr><td><code>connected</code></td><td>모듈이 허브에 접속</td><td>모듈 IP</td><td><code>192.168.0.9</code></td></tr>
+  <tr><td><code>disconnected</code></td><td>접속이 끊김</td><td>모듈 IP</td><td><code>192.168.0.9</code></td></tr>
+  <tr><td><code>fall_suspected</code></td><td>낙상의심 시작</td><td>(비어 있음)</td><td></td></tr>
+  <tr><td><code>fall_cleared</code></td><td>낙상의심 해제</td><td>해제 사유: <code>presence</code>(재실 감지), <code>floor_quiet</code>(바닥 변동 0.25 dB 미만 2초), <code>departure</code>(퇴실), <code>manual</code>(보호자 확인)</td><td><code>floor_quiet</code></td></tr>
+  <tr><td><code>fall_ack</code></td><td>API로 보호자 확인</td><td>엔진 응답</td><td></td></tr>
+  <tr><td><code>installed</code></td><td>모듈 설치 (설치값 변경 포함)</td><td><code>&lt;병실&gt;-&lt;침상&gt;</code></td><td><code>302-1</code></td></tr>
+  <tr><td><code>uninstalled</code></td><td>설치 종료 (해제, 교체, 침대 사용 중지)</td><td><code>&lt;병실&gt;-&lt;침상&gt;</code></td><td><code>302-1</code></td></tr>
+  <tr><td><code>profile_changed</code></td><td>다른 프로필로 엔진을 다시 띄움</td><td>이전 SHA 앞 16자리 → 새 파일</td><td></td></tr>
+  <tr><td><code>ota_started</code></td><td>무선 업데이트 시작</td><td>파일명, 크기, SHA‑256 앞 16자리</td><td><code>firmware.bin 907392 bytes sha256=9ba46e6d…</code></td></tr>
+  <tr><td><code>ota_confirmed</code></td><td>새 펌웨어 확정</td><td>칸, 빌드, 파일명</td><td><code>app0 build=d3a8718e firmware.bin</code></td></tr>
+  <tr><td><code>ota_rolled_back</code></td><td>이전 펌웨어로 자동 복귀</td><td>시험한 칸 → 현재 칸</td><td><code>app1 -&gt; app0</code></td></tr>
+  <tr><td><code>ota_failed</code></td><td>전송 또는 검사 실패</td><td>실패 사유</td><td><code>OTA_END: OTA_SHA_MISMATCH</code></td></tr>
+</table>
+<p>첫 DB 구조에서 쓰던 <code>assigned</code> 사건은 이전 기록에만 남아 있습니다.</p>
+
+<h3>4.7 1분 집계 (<code>/api/history?step=60</code>)</h3>
+<p>별도 테이블 없이 조회할 때 계산합니다. 시각은 분 단위(<code>…:00</code>)입니다. 재실은 1분 안에 재실이 한 번이라도 있으면 재실, 없고 공실이 있으면 공실, 둘 다 없으면 판정중입니다. 심박·호흡은 값이 있는 초들의 평균(소수 1자리)이고, 낙상은 1분 안에 한 번이라도 있으면 1입니다.</p>
+
+<h3>4.8 DB 구조 변경과 CSV 가져오기</h3>
+<ul>
+  <li>첫 DB 구조(<code>devices.room/bed_no</code>, <code>calibrations</code>)는 허브를 시작할 때 자동으로 바뀝니다. 바꾸기 전에 <code>medicalradar.v1-backup-&lt;시각&gt;.db</code>로 백업합니다.
+    <ul>
+      <li>배정돼 있던 모듈은 그 침대의 설치 기록이 됩니다. 시작 시각은 마지막 배정 시각입니다.</li>
+      <li><code>calibrations</code>의 프로필 파일은 <code>profiles</code>로 옮깁니다.</li>
+    </ul>
+    2026‑12‑08 11:06에 실제 DB를 이렇게 바꿨습니다.</li>
+  <li>예전 일별 CSV는 <code>python -B server/hub_store.py import-csv [CSV …]</code>로 <code>measurements</code>에 넣을 수 있습니다(2026‑12‑07 CSV 3,377행).</li>
+</ul>
+
+<h3>4.9 DB 다이어그램</h3>
+<p>설치 이력(<code>installations</code>)이 모듈, 침대, 프로필을 잇습니다. 측정값과 사건은 모듈 시리얼로 쌓입니다. 측정값과 사건은 모듈이 등록되기 전에도 남을 수 있어서, DB에 외래키 제약은 걸지 않았습니다. 그림의 FK는 참조 관계만 뜻합니다.</p>
+<figure style="margin:14px 0 6px;border:1px solid var(--line);border-radius:10px;padding:12px 10px 4px;"><svg viewBox="0 0 1000 592" width="100%" role="img" aria-label="MedicalRadar DB 다이어그램" xmlns="http://www.w3.org/2000/svg" font-family="Malgun Gothic, Noto Sans KR, sans-serif"><rect x="20" y="20" width="280" height="188" rx="8" fill="#fff" stroke="#1d2433" stroke-width="1.5"/><path d="M20 28 a8 8 0 0 1 8 -8 h264 a8 8 0 0 1 8 8 v26 h-280 z" fill="#1d2433"/><text x="32" y="42" fill="#fff" font-weight="700" font-size="14">devices</text><text x="288" y="42" fill="#c9d3ff" font-size="12" text-anchor="end">모듈</text><text x="32" y="69" font-size="12.5" font-family="Consolas, monospace" font-weight="700">serial</text><text x="190" y="69" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="288" y="69" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><rect x="21" y="76" width="278" height="22" fill="#f4f6fa"/><text x="32" y="91" font-size="12.5" font-family="Consolas, monospace">mac</text><text x="190" y="91" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="32" y="113" font-size="12.5" font-family="Consolas, monospace">last_ip</text><text x="190" y="113" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="21" y="120" width="278" height="22" fill="#f4f6fa"/><text x="32" y="135" font-size="12.5" font-family="Consolas, monospace">profile_path</text><text x="190" y="135" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="32" y="157" font-size="12.5" font-family="Consolas, monospace">profile_sha</text><text x="190" y="157" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="21" y="164" width="278" height="22" fill="#f4f6fa"/><text x="32" y="179" font-size="12.5" font-family="Consolas, monospace">first_seen</text><text x="190" y="179" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="32" y="201" font-size="12.5" font-family="Consolas, monospace">last_seen</text><text x="190" y="201" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="360" y="20" width="280" height="320" rx="8" fill="#fff" stroke="#1d2433" stroke-width="1.5"/><path d="M360 28 a8 8 0 0 1 8 -8 h264 a8 8 0 0 1 8 8 v26 h-280 z" fill="#1d2433"/><text x="372" y="42" fill="#fff" font-weight="700" font-size="14">installations</text><text x="628" y="42" fill="#c9d3ff" font-size="12" text-anchor="end">설치 이력</text><text x="372" y="69" font-size="12.5" font-family="Consolas, monospace" font-weight="700">id</text><text x="530" y="69" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="628" y="69" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><rect x="361" y="76" width="278" height="22" fill="#f4f6fa"/><text x="372" y="91" font-size="12.5" font-family="Consolas, monospace">serial</text><text x="530" y="91" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="628" y="91" font-size="11" font-weight="700" fill="#2e7d32" text-anchor="end">FK</text><text x="372" y="113" font-size="12.5" font-family="Consolas, monospace">bed_id</text><text x="530" y="113" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="628" y="113" font-size="11" font-weight="700" fill="#2e7d32" text-anchor="end">FK</text><rect x="361" y="120" width="278" height="22" fill="#f4f6fa"/><text x="372" y="135" font-size="12.5" font-family="Consolas, monospace">installed_at</text><text x="530" y="135" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="372" y="157" font-size="12.5" font-family="Consolas, monospace">removed_at</text><text x="530" y="157" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="361" y="164" width="278" height="22" fill="#f4f6fa"/><text x="372" y="179" font-size="12.5" font-family="Consolas, monospace">height_cm</text><text x="530" y="179" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">REAL</text><text x="372" y="201" font-size="12.5" font-family="Consolas, monospace">tilt_deg</text><text x="530" y="201" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">REAL</text><rect x="361" y="208" width="278" height="22" fill="#f4f6fa"/><text x="372" y="223" font-size="12.5" font-family="Consolas, monospace">distance_cm</text><text x="530" y="223" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">REAL</text><text x="372" y="245" font-size="12.5" font-family="Consolas, monospace">mount</text><text x="530" y="245" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="361" y="252" width="278" height="22" fill="#f4f6fa"/><text x="372" y="267" font-size="12.5" font-family="Consolas, monospace">position</text><text x="530" y="267" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="372" y="289" font-size="12.5" font-family="Consolas, monospace">profile_sha</text><text x="530" y="289" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="628" y="289" font-size="11" font-weight="700" fill="#2e7d32" text-anchor="end">FK</text><rect x="361" y="296" width="278" height="22" fill="#f4f6fa"/><text x="372" y="311" font-size="12.5" font-family="Consolas, monospace">installer</text><text x="530" y="311" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="372" y="333" font-size="12.5" font-family="Consolas, monospace">note</text><text x="530" y="333" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="700" y="20" width="280" height="210" rx="8" fill="#fff" stroke="#1d2433" stroke-width="1.5"/><path d="M700 28 a8 8 0 0 1 8 -8 h264 a8 8 0 0 1 8 8 v26 h-280 z" fill="#1d2433"/><text x="712" y="42" fill="#fff" font-weight="700" font-size="14">beds</text><text x="968" y="42" fill="#c9d3ff" font-size="12" text-anchor="end">침대</text><text x="712" y="69" font-size="12.5" font-family="Consolas, monospace" font-weight="700">id</text><text x="870" y="69" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="968" y="69" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><rect x="701" y="76" width="278" height="22" fill="#f4f6fa"/><text x="712" y="91" font-size="12.5" font-family="Consolas, monospace">room</text><text x="870" y="91" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="968" y="91" font-size="11" font-weight="700" fill="#b76e00" text-anchor="end">UQ</text><text x="712" y="113" font-size="12.5" font-family="Consolas, monospace">bed_no</text><text x="870" y="113" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="968" y="113" font-size="11" font-weight="700" fill="#b76e00" text-anchor="end">UQ</text><rect x="701" y="120" width="278" height="22" fill="#f4f6fa"/><text x="712" y="135" font-size="12.5" font-family="Consolas, monospace">floor</text><text x="870" y="135" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="712" y="157" font-size="12.5" font-family="Consolas, monospace">ward</text><text x="870" y="157" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="701" y="164" width="278" height="22" fill="#f4f6fa"/><text x="712" y="179" font-size="12.5" font-family="Consolas, monospace">active</text><text x="870" y="179" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="712" y="201" font-size="12.5" font-family="Consolas, monospace">note</text><text x="870" y="201" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="701" y="208" width="278" height="22" fill="#f4f6fa"/><text x="712" y="223" font-size="12.5" font-family="Consolas, monospace">created</text><text x="870" y="223" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="700" y="270" width="280" height="144" rx="8" fill="#fff" stroke="#1d2433" stroke-width="1.5"/><path d="M700 278 a8 8 0 0 1 8 -8 h264 a8 8 0 0 1 8 8 v26 h-280 z" fill="#1d2433"/><text x="712" y="292" fill="#fff" font-weight="700" font-size="14">profiles</text><text x="968" y="292" fill="#c9d3ff" font-size="12" text-anchor="end">빈방학습 프로필</text><text x="712" y="319" font-size="12.5" font-family="Consolas, monospace" font-weight="700">sha</text><text x="870" y="319" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="968" y="319" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><rect x="701" y="326" width="278" height="22" fill="#f4f6fa"/><text x="712" y="341" font-size="12.5" font-family="Consolas, monospace">data</text><text x="870" y="341" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">BLOB</text><text x="712" y="363" font-size="12.5" font-family="Consolas, monospace">serial</text><text x="870" y="363" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="701" y="370" width="278" height="22" fill="#f4f6fa"/><text x="712" y="385" font-size="12.5" font-family="Consolas, monospace">source_path</text><text x="870" y="385" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="712" y="407" font-size="12.5" font-family="Consolas, monospace">first_seen</text><text x="870" y="407" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="20" y="380" width="280" height="166" rx="8" fill="#fff" stroke="#1d2433" stroke-width="1.5"/><path d="M20 388 a8 8 0 0 1 8 -8 h264 a8 8 0 0 1 8 8 v26 h-280 z" fill="#1d2433"/><text x="32" y="402" fill="#fff" font-weight="700" font-size="14">measurements</text><text x="288" y="402" fill="#c9d3ff" font-size="12" text-anchor="end">1초 측정값</text><text x="32" y="429" font-size="12.5" font-family="Consolas, monospace" font-weight="700">serial</text><text x="190" y="429" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="288" y="429" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><rect x="21" y="436" width="278" height="22" fill="#f4f6fa"/><text x="32" y="451" font-size="12.5" font-family="Consolas, monospace" font-weight="700">ts</text><text x="190" y="451" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="288" y="451" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><text x="32" y="473" font-size="12.5" font-family="Consolas, monospace">presence</text><text x="190" y="473" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><rect x="21" y="480" width="278" height="22" fill="#f4f6fa"/><text x="32" y="495" font-size="12.5" font-family="Consolas, monospace">heart</text><text x="190" y="495" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">REAL</text><text x="32" y="517" font-size="12.5" font-family="Consolas, monospace">breath</text><text x="190" y="517" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">REAL</text><rect x="21" y="524" width="278" height="22" fill="#f4f6fa"/><text x="32" y="539" font-size="12.5" font-family="Consolas, monospace">fall</text><text x="190" y="539" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><rect x="360" y="380" width="280" height="144" rx="8" fill="#fff" stroke="#1d2433" stroke-width="1.5"/><path d="M360 388 a8 8 0 0 1 8 -8 h264 a8 8 0 0 1 8 8 v26 h-280 z" fill="#1d2433"/><text x="372" y="402" fill="#fff" font-weight="700" font-size="14">events</text><text x="628" y="402" fill="#c9d3ff" font-size="12" text-anchor="end">사건 기록</text><text x="372" y="429" font-size="12.5" font-family="Consolas, monospace" font-weight="700">id</text><text x="530" y="429" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">INTEGER</text><text x="628" y="429" font-size="11" font-weight="700" fill="#2f55d4" text-anchor="end">PK</text><rect x="361" y="436" width="278" height="22" fill="#f4f6fa"/><text x="372" y="451" font-size="12.5" font-family="Consolas, monospace">serial</text><text x="530" y="451" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="628" y="451" font-size="11" font-weight="700" fill="#6b7280" text-anchor="end">IX</text><text x="372" y="473" font-size="12.5" font-family="Consolas, monospace">ts</text><text x="530" y="473" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="628" y="473" font-size="11" font-weight="700" fill="#6b7280" text-anchor="end">IX</text><rect x="361" y="480" width="278" height="22" fill="#f4f6fa"/><text x="372" y="495" font-size="12.5" font-family="Consolas, monospace">kind</text><text x="530" y="495" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><text x="372" y="517" font-size="12.5" font-family="Consolas, monospace">detail</text><text x="530" y="517" font-size="11.5" fill="#5b6475" font-family="Consolas, monospace">TEXT</text><path d="M300 65.0 L330 65.0 L330 87.0 L360 87.0" fill="none" stroke="#2f55d4" stroke-width="1.5"/><path d="M348 87.0 L360 80.0 M348 87.0 L360 94.0" stroke="#2f55d4" stroke-width="1.5" fill="none"/><path d="M306 59.0 V71.0 M310 59.0 V71.0" stroke="#2f55d4" stroke-width="1.5"/><path d="M300 65.0 L330 65.0 L330 447.0 L360 447.0" fill="none" stroke="#2f55d4" stroke-width="1.5"/><path d="M348 447.0 L360 440.0 M348 447.0 L360 454.0" stroke="#2f55d4" stroke-width="1.5" fill="none"/><path d="M306 59.0 V71.0 M310 59.0 V71.0" stroke="#2f55d4" stroke-width="1.5"/><text x="336" y="372" font-size="11.5" fill="#5b6475">serial</text><path d="M20 65.0 L8 65.0 L8 425.0 L20 425.0" fill="none" stroke="#2f55d4" stroke-width="1.5"/><path d="M8 425.0 L20 418.0 M8 425.0 L20 432.0" stroke="#2f55d4" stroke-width="1.5" fill="none"/><path d="M14 59.0 V71.0 M10 59.0 V71.0" stroke="#2f55d4" stroke-width="1.5"/><path d="M700 65.0 L670 65.0 L670 109.0 L640 109.0" fill="none" stroke="#2f55d4" stroke-width="1.5"/><path d="M652 109.0 L640 102.0 M652 109.0 L640 116.0" stroke="#2f55d4" stroke-width="1.5" fill="none"/><path d="M694 59.0 V71.0 M690 59.0 V71.0" stroke="#2f55d4" stroke-width="1.5"/><path d="M700 315.0 L670 315.0 L670 285.0 L640 285.0" fill="none" stroke="#2f55d4" stroke-width="1.5"/><path d="M652 285.0 L640 278.0 M652 285.0 L640 292.0" stroke="#2f55d4" stroke-width="1.5" fill="none"/><path d="M694 309.0 V321.0 M690 309.0 V321.0" stroke="#2f55d4" stroke-width="1.5"/><text x="20" y="580" font-size="12" fill="#5b6475"><tspan font-weight="700" fill="#2f55d4">PK</tspan> 기본키 · <tspan font-weight="700" fill="#2e7d32">FK</tspan> 참조 · <tspan font-weight="700" fill="#b76e00">UQ</tspan> (room, bed_no) 중복 불가 · <tspan font-weight="700" fill="#6b7280">IX</tspan> 인덱스 · 선: 1 : N (막대 = 1, 갈퀴 = N)</text></svg></figure>
+
+<!-- ===================================================== -->
+<h2 id="s5">5. 허브 API</h2>
+<p>주소 <code>http://127.0.0.1:8770</code>. 이 PC 안에서만 접속할 수 있습니다. 시각 형식은 <code>YYYY-MM-DD HH:MM:SS</code>(현지 시각)입니다.</p>
+<table>
+  <tr><th>요청</th><th>설명</th></tr>
+  <tr><td><code>GET /api/health</code></td><td>동작 확인, 등록 모듈 수</td></tr>
+  <tr><td><code>GET /api/devices</code></td><td>모듈 목록: 현재 설치(침대, 설치값), 온라인 여부, 마지막 접속, 펌웨어(실행 중인 칸, 빌드, 업데이트 상태)</td></tr>
+  <tr><td><code>GET /api/beds</code></td><td>침대 목록: 층, 병동, 사용 여부, 지금 설치된 모듈과 설치값, 온라인 여부</td></tr>
+  <tr><td><code>GET /api/installations?serial=|label=&amp;current=1</code></td><td>설치 이력 (최신순). <code>current=1</code>이면 지금 설치 중인 것만</td></tr>
+  <tr><td><code>GET /api/live</code></td><td>모듈별 최신 1초 값과 침상 라벨</td></tr>
+  <tr><td><code>GET /api/history?serial=|label=&amp;from=&amp;to=&amp;step=1|60</code></td><td>측정 이력. <code>serial=</code>은 그 모듈의 기록, <code>label=</code>은 그 침대의 기록입니다(설치 기간 기준이라 모듈을 교체해도 이어지고, 행마다 <code>serial</code>이 붙음). <code>step=60</code>이면 1분 집계(4.7)</td></tr>
+  <tr><td><code>GET /api/events?serial=&amp;kind=&amp;from=&amp;to=</code></td><td>이벤트 조회</td></tr>
+  <tr><td><code>POST /api/beds</code></td><td><code>{"room","bedNo","floor","ward","active","note"}</code>: 침대 등록·수정. <code>active: false</code>면 그 침대의 설치가 종료됨</td></tr>
+  <tr><td><code>POST /api/install</code></td><td><code>{"serial","room","bedNo","heightCm","tiltDeg","distanceCm","mount","position","installer","note","profilePath"}</code>: 설치. 그 모듈의 이전 설치와 그 침대의 이전 설치는 종료됨. <code>profilePath</code>를 주면 그 HRP2를 DB에 넣어 이 설치에 연결</td></tr>
+  <tr><td><code>POST /api/uninstall</code></td><td><code>{"serial"}</code>: 설치 종료</td></tr>
+  <tr><td><code>POST /api/assign</code></td><td>이전 방식 호환: 설치값 없이 설치. <code>room: null</code>이면 설치 종료</td></tr>
+  <tr><td><code>POST /api/fall-ack</code></td><td><code>{"serial"}</code>: 보호자 확인으로 낙상의심 해제</td></tr>
+  <tr><td><code>POST /api/ota</code> / <code>GET /api/ota?serial=</code></td><td>무선 업데이트 시작 / 진행 상황 조회 (6장)</td></tr>
+  <tr><td><code>POST /api/ota/all</code> / <code>GET /api/ota/all</code></td><td><code>{"path"}</code>: 병원 전체 모듈을 한 대씩 차례로 업데이트 / 진행 상황 조회 (6.1)</td></tr>
+  <tr><td><code>POST /api/learn</code> / <code>GET /api/learn?serial=</code></td><td><code>{"serial","geometry":{"height","left","right","front","back","margin","bed_height"}}</code>(미터): 빈방 학습 시작 / 마지막 학습 결과와 지금 프로필의 침대 배치 조회 (6.2)</td></tr>
+</table>
+<div class="note">POST 요청에는 <code>Content-Type: application/json</code>과 <code>X-MedicalRadar-Action: &lt;경로 마지막 이름&gt;</code> 헤더가 있어야 합니다. 없으면 403으로 거부합니다(웹페이지에서 몰래 보내는 요청 방지). 본문은 <code>Content-Length</code>를 붙여 보내야 합니다. 길이 없이 나눠 보내는(chunked) 본문은 빈 요청으로 처리됩니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s6">6. 무선 펌웨어 업데이트</h2>
+<pre><code>python -B server/hub_ota.py HRS-2026-0001 firmware/.pio/build/hrs_com3_wifi/firmware.bin
+python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
+
+<h3>절차</h3>
+<div class="flow">
+  <div class="node"><b>1. 전송</b>모듈이 접속한 연결로 1 KiB씩 보냄. 조각마다 모듈이 응답</div>
+  <div class="arrow"></div>
+  <div class="node"><b>2. 확인</b>쉬고 있는 칸에 쓰기. SHA‑256과 이미지 검사</div>
+  <div class="arrow"></div>
+  <div class="node"><b>3. 시험 부팅</b>새 칸으로 재부팅</div>
+  <div class="arrow"></div>
+  <div class="node"><b>4. 확정 또는 복귀</b>조건을 채우면 확정. 120초 안에 못 채우면 이전 칸으로</div>
+</div>
+
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>확정 조건</td><td>새 펌웨어가 ① 허브에 다시 접속하고 ② 허브 명령을 받고 ③ 레이더 프레임 50개를 보냄. 이 세 가지를 모두 마치면 스스로 확정합니다.</td></tr>
+  <tr><td>자동 복귀</td><td>120초 안에 확정하지 못하거나, 시험 중 멈추거나 재부팅되면 이전 펌웨어로 돌아갑니다. 부트로더에 롤백 기능이 있으면 그것을 쓰고, 없으면 펌웨어가 부트 칸을 미리 되돌려 둡니다.</td></tr>
+  <tr><td>허브가 거부하는 경우</td><td>ESP32 앱 이미지가 아님 · 칸 크기(1.875 MB)보다 큼 · 무선 업데이트 표식(<code>HRS_OTA_V1</code>)이 없음 · 모듈이 접속해 있지 않음 · 모듈 펌웨어가 업데이트를 지원하지 않음 · 이미 업데이트 중</td></tr>
+  <tr><td>진행 상태</td><td><code>sending</code> → <code>verifying</code> → <code>rebooting</code> → <code>trial</code> → <code>confirmed</code> | <code>rolled_back</code> | <code>failed</code></td></tr>
+  <tr><td>소요 시간</td><td>약 900 KB 기준 전송 약 45초, 전체 약 52초. 그동안 해당 침상의 측정이 끊겨 대시보드에 "측정 대기"로 표시됩니다.</td></tr>
+  <tr><td>보안</td><td>측정 데이터와 같은 TLS‑PSK 연결로만 받습니다. USB 명령으로는 업데이트할 수 없습니다.</td></tr>
+</table>
+
+<h3>6.1 병원 전체 업데이트</h3>
+<p>대시보드의 <b>펌웨어 업데이트</b> 버튼(또는 <code>POST /api/ota/all</code>)으로 허브에 등록된 모든 모듈을 업데이트합니다(<code>server/hub_rollout.py</code>).</p>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>순서</td><td>침대(호실·번호) 순, 미설치 모듈은 마지막. <b>한 번에 한 대</b>만 업데이트하므로 다른 침대는 계속 측정합니다.</td></tr>
+  <tr><td>건너뜀</td><td>연결 안 됨(<code>offline</code>), 무선 업데이트 미지원(<code>no_wireless_update</code>), 학습·업데이트 중(<code>busy</code>)</td></tr>
+  <tr><td>중단</td><td>한 대라도 실패하거나 이전 펌웨어로 돌아가면 그 자리에서 멈춥니다. 남은 모듈은 손대지 않습니다(<code>not_started</code>). 파일이 펌웨어가 아니면 시작 전에 거부합니다.</td></tr>
+  <tr><td>모듈 상태</td><td><code>pending</code> → <code>updating</code> → <code>confirmed</code> | <code>rolled_back</code> | <code>failed</code>, 또는 <code>skipped</code> / <code>not_started</code></td></tr>
+  <tr><td>전체 상태</td><td><code>running</code> → <code>done</code> | <code>stopped</code> | <code>failed</code>. 한 번에 하나만 실행합니다. 대시보드를 닫아도 허브에서 계속되고, 다시 열면 진행 상황을 이어서 보여 줍니다(허브를 다시 시작하면 기록은 사라짐).</td></tr>
+</table>
+
+<h3>6.2 빈방 학습</h3>
+<p>대시보드 호실 설정의 <b>배경 학습</b> 탭(또는 <code>POST /api/learn</code>)에서 모듈을 떼지 않고 Wi‑Fi로 학습합니다(<code>server/hub_learn.py</code>).</p>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>조건</td><td>모듈이 접속해 있고 침대에 설치되어 있어야 하며, 업데이트·학습 중이 아니어야 합니다.</td></tr>
+  <tr><td>절차</td><td>준비 8초(80프레임, 사람이 감지 구역에서 나감) → 빈방 10초(100프레임) 기록 → GUI와 같은 방식(<code>installation_setup.py</code>)으로 학습 → 같은 침대·같은 설치값에 새 프로필로 <b>새 설치 기록</b>을 만들고 모듈을 다시 접속시켜 바로 새 프로필로 계산</td></tr>
+  <tr><td>침대 배치</td><td>천장 설치 전용(기울기 −90° 고정). 레이더 높이, 침대 왼쪽·오른쪽·앞·뒤, 여유 폭, 침대 높이(미터). 보내지 않은 값은 지금 프로필 값을 씁니다.</td></tr>
+  <tr><td>실패</td><td>프레임이 빠지거나(번호 끊김, CRC 오류) 모듈 연결이 끊기면 실패로 끝나고 기존 프로필은 그대로입니다.</td></tr>
+  <tr><td>기록</td><td>DB 폴더 <code>learn/&lt;시리얼&gt;_&lt;시각&gt;/</code>에 원신호(<code>uart.bin</code>), 프레임 시각, 학습 프로필, 결과를 남깁니다. 이벤트 <code>learn_started</code>, <code>learned</code>, <code>learn_failed</code>.</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s7">7. 대시보드 (jcoms_health_dash)</h2>
+<p>Windows 앱 <code>rhc_monitor_v2.exe</code>입니다. 환자 정보는 앱 폴더의 <code>records/patient info.xlsx</code>(병실별 시트)에서 읽습니다.</p>
+
+<h3>화면</h3>
+<table>
+  <tr><th>화면</th><th>기능</th></tr>
+  <tr><td>대시보드</td><td>층 탭(전체 / 1~7층), 상태 필터(전체·위험·주의·정상·부재·측정 대기·미배정), 병상 카드(환자명, 심박, 호흡, 낙상, 상태). 상단에 병원명, 재실·부재·측정 대기 인원, 경보 문구가 표시됩니다.</td></tr>
+  <tr><td>최근 알림 / 알림 패널</td><td>위험·주의 발생 기록과 "조치완료" 처리</td></tr>
+  <tr><td>통계</td><td>침상별 심박·호흡 통계. 실시간 모드에서는 허브 DB의 최근 30일 이력(1분 단위)을 사용</td></tr>
+  <tr><td>기록</td><td>침상별 측정 기록</td></tr>
+  <tr><td>전체 설정</td><td><b>병원 이름</b>(1~30자, 상단에 표시), 심박·호흡 기준값, 층 배치, <b>실시간 레이더 데이터</b> 스위치와 허브 주소(기본 <code>http://127.0.0.1:8770</code>)</td></tr>
+  <tr><td>호실 설정 (침상 톱니바퀴) · 사용자 설정</td><td>환자 이름(필수), 등록번호, 나이, 성별, 혈액형, 주요 질환, 특이사항</td></tr>
+  <tr><td>호실 설정 · 배경 학습</td><td>한 화면에서 설치 순서대로: ① <b>모듈 연결</b>(현재·미설치 접속 모듈·직접 입력, 온라인 여부, 설치 일시, 설치 저장·설치 해제) ② <b>천장 설치</b> 높이(cm) ③ <b>침대 배치</b>: 레이더를 가운데 고정한 평면도에서 침대를 끌어 옮기고 모서리로 크기 조절, 여유 폭, 침대 높이(누르고 있는 동안 3D로 높이를 보여 주고 놓으면 2D로 돌아감), <b>프리셋</b>(천장 높이+침대 배치를 이름으로 저장·불러오기·삭제, 최대 50개) ④ <b>빈방 학습</b> 시작과 진행·결과 표시. 학습 중에는 창을 닫거나 저장할 수 없습니다.</td></tr>
+  <tr><td>펌웨어 업데이트 (상단 버튼)</td><td>파일 찾기(.bin) 또는 경로 붙여넣기 → 대상 모듈 수 확인 → 병원 전체 순차 업데이트(6.1). 진행 중에는 전체 진행률, 지금 업데이트 중인 모듈, 모듈별 상태(대기·업데이트 중·완료·되돌림·실패·건너뜀·시작 안 함, 버전 변화)를, 끝나면 요약과 중단 이유를 보여 줍니다.</td></tr>
+</table>
+
+<h3>실시간 모드 동작</h3>
+<table>
+  <tr><th>ID</th><th>기능</th><th>내용</th></tr>
+  <tr><td class="id">D‑01</td><td>실시간 표시</td><td>2초마다 <code>/api/live</code>를 읽어 병상 카드를 갱신합니다. 툴바에 "실시간 수신"이, 상단에 "실시간 레이더"가 표시됩니다.</td></tr>
+  <tr><td class="id">D‑02</td><td>허브 끊김 처리</td><td>허브에 연결할 수 없으면 값을 지우고 "허브 연결 끊김"을 표시합니다. 오래된 값은 보여 주지 않습니다.</td></tr>
+  <tr><td class="id">D‑03</td><td>모듈 배정</td><td>등록 창에서 저장하면 <code>/api/install</code>로 설치값과 함께 설치합니다. 시리얼을 비우면 <code>/api/uninstall</code>로 설치를 종료합니다. 모듈과 설치값이 그대로면 아무것도 보내지 않습니다. 모듈 목록은 약 10초마다 새로 고칩니다.</td></tr>
+  <tr><td class="id">D‑04</td><td>DB 이력 사용</td><td>침상마다 30일 이력을 한 번 불러오고, 그 뒤의 실시간 1초 값은 1분 행으로 묶어 이어 붙입니다.</td></tr>
+  <tr><td class="id">D‑05</td><td>재생(데모) 모드</td><td>스위치를 끄면 기존 CSV 재생 방식으로 동작합니다.</td></tr>
+  <tr><td class="id">D‑06</td><td>빈방 학습</td><td><code>/api/learn</code>으로 시작하고 1초마다 진행 상황을 읽습니다. 설치 정보를 바꾸고 저장하지 않았으면 먼저 저장하도록 안내합니다.</td></tr>
+  <tr><td class="id">D‑07</td><td>병원 전체 펌웨어 업데이트</td><td><code>/api/ota/all</code>로 시작하고 진행 중에는 1초마다 상태를 읽습니다. 진행 중에는 새 업데이트를 시작할 수 없습니다.</td></tr>
+  <tr><td class="id">D‑08</td><td>허브 오류 안내</td><td>허브의 거부 사유(모듈 끊김, 미설치, 학습·업데이트 중, 잘못된 펌웨어 파일 등)를 한국어 문장으로 보여 줍니다.</td></tr>
+</table>
+
+<h3>상태 표시 규칙</h3>
+<table>
+  <tr><th>허브 값</th><th>대시보드 표시</th></tr>
+  <tr><td>낙상의심</td><td><span class="pill p-red">위험</span> 공실이어도 가장 먼저 표시</td></tr>
+  <tr><td>공실</td><td><span class="pill p-gray">부재</span></td></tr>
+  <tr><td>판정중 / 모듈 끊김</td><td><span class="pill p-gray">측정 대기</span></td></tr>
+  <tr><td>재실인데 심박·호흡 값이 아직 없음</td><td>해당 항목만 회색("—"), 경보 없음</td></tr>
+</table>
+
+<h3>심박·호흡 기준값 (기본값, 전체 설정에서 변경 가능)</h3>
+<table>
+  <tr><th></th><th><span class="pill p-green">정상</span></th><th><span class="pill p-orange">주의</span></th><th><span class="pill p-red">위험</span></th></tr>
+  <tr><td>심박 (BPM)</td><td>70 ~ 85</td><td>60 ~ 70 미만, 85 초과 ~ 94</td><td>60 미만, 94 초과</td></tr>
+  <tr><td>호흡 (RPM)</td><td>15 ~ 25</td><td>10 ~ 15 미만, 25 초과 ~ 30</td><td>10 미만, 30 초과</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s8">8. Garmin 심박 비교 도구</h2>
+<pre><code>python -B server/hr_compare.py      →  http://127.0.0.1:8766/</code></pre>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>입력</td><td>HRS 심박: <code>socket://127.0.0.1:55012</code>(허브 출력) 또는 USB. Garmin 심박: BLE 표준 심박 서비스(0x180D)로 실시간 수신</td></tr>
+  <tr><td>정확도</td><td><code>100 × (1 − |HRS − Garmin| / Garmin)</code> %. 95% 이상을 "일치"로 셉니다.</td></tr>
+  <tr><td>통계</td><td>비교 초 수, 평균·최저 정확도, 95% 이상 비율, 평균 차이(bias), MAE, RMSE, 상관계수 r</td></tr>
+  <tr><td>저장</td><td>"저장"을 누르면 <code>MedicalRadar_backups\hr_compare_saved_&lt;시각&gt;\</code>에 <code>data.csv</code>, <code>summary.txt</code>, <code>summary.json</code>, <code>chart.png</code>를 만듭니다. 초 단위 자동 기록 <code>hr_compare_&lt;시각&gt;.csv</code>도 따로 남깁니다.</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s9">9. 검증 현황</h2>
+<table>
+  <tr><th>항목</th><th>방법</th><th>결과</th></tr>
+  <tr><td>PC 엔진과 기존 알고리즘의 동등성</td><td>Bandicam 녹화 3구간, 1,589프레임 재생 비교</td><td class="ok">차이 0</td></tr>
+  <tr><td>Wi‑Fi 전송</td><td>COM3 실측 60초</td><td class="ok">600프레임, 누락 0, RSSI 약 −45 dBm</td></tr>
+  <tr><td>다중 모듈 · 중복 시리얼 · 낙상 분리</td><td>녹화 데이터를 재생하는 가짜 모듈 2대 (<code>verify_hub.py</code>)</td><td class="ok">통과</td></tr>
+  <tr><td>DB · API · 배정 · 1분 이력</td><td>실제 SQLite와 API (<code>StoreApiTest</code>)</td><td class="ok">통과</td></tr>
+  <tr><td>무선 업데이트 (가짜 모듈)</td><td>확정, 복귀, 거부 조건 (<code>OtaTest</code>)</td><td class="ok">통과 (테스트 5개, 3회 연속)</td></tr>
+  <tr><td>무선 업데이트 (COM3 실기)</td><td>907 KB 이미지 전송</td><td class="ok">52초 만에 확정</td></tr>
+  <tr><td>자동 복귀 (COM3 실기)</td><td>확정하지 않는 시험 이미지</td><td class="ok">120초 뒤 이전 칸으로 복귀</td></tr>
+  <tr><td>빈방 학습 (가짜 모듈)</td><td>정상 학습·새 프로필 적용·재접속, 거부 조건, 연결 끊김 실패 (<code>LearnTest</code>)</td><td class="ok">통과</td></tr>
+  <tr><td>빈방 학습 (COM3 실기)</td><td>대시보드 배경 학습 탭에서 302‑1, 천장 290 cm</td><td class="ok">2회 모두 180프레임 무누락, 새 프로필로 즉시 계산</td></tr>
+  <tr><td>병원 전체 업데이트 (가짜 모듈)</td><td>순차 확정·미지원 건너뜀·끊김 건너뜀·복귀 시 중단 (<code>RolloutTest</code>)</td><td class="ok">통과 (허브 테스트 10개)</td></tr>
+  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">50개 통과, 실기값 표시·경보·학습 확인</td></tr>
+  <tr><td>심박 정확도 (Garmin 대비)</td><td>1,015초 비교</td><td class="tbd">평균 92.3%, HRS가 약 5.9 BPM 낮음, r = 0.009</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s10">10. 제약과 미구현 항목</h2>
+<table>
+  <tr><th>항목</th><th>현재 상태</th></tr>
+  <tr><td>심박 정확도</td><td>Garmin 대비 평균 92.3%, 상관이 거의 없음(r = 0.009). 알고리즘 개선이 필요합니다.</td></tr>
+  <tr><td>실기 다중 모듈</td><td>실제 모듈은 COM3 한 대로만 확인했습니다. 여러 대 동시 동작은 시뮬레이션으로만 검증했습니다.</td></tr>
+  <tr><td>"조치완료"와 낙상 해제</td><td>대시보드의 "조치완료"는 모듈의 낙상의심 상태를 해제하지 않습니다. 허브 API(<code>/api/fall-ack</code>)는 준비되어 있고, 연결만 남았습니다.</td></tr>
+  <tr><td>암호화 키</td><td>모든 모듈이 같은 TLS 키를 씁니다. 모듈별 키는 미구현입니다.</td></tr>
+  <tr><td>새 모듈 추가</td><td>설치한 방에서 빈방학습을 해야 합니다. 대시보드 호실 설정의 배경 학습 탭에서 할 수 있습니다(6.2). 기존 프로필 파일은 <code>POST /api/install</code>의 <code>profilePath</code>로 넣거나 <code>profiles/&lt;시리얼&gt;.hrp2</code>에 두면 됩니다. 첫 무선 업데이트 펌웨어는 케이블로 한 번 설치해야 합니다.</td></tr>
+  <tr><td>USB 모드</td><td>모듈에 USB 처리 펌웨어가 남지 않습니다. 필요하면 케이블로 설치해야 합니다.</td></tr>
+  <tr><td>업데이트 중 측정 공백</td><td>업데이트하는 약 50초 동안 해당 침상의 측정이 끊깁니다. 병원 전체 업데이트는 한 대씩 하므로 모듈 수 × 약 1분이 걸립니다.</td></tr>
+  <tr><td>병원 전체 업데이트 실기</td><td>가짜 모듈로만 검증했습니다. 실제 모듈 여러 대로는 아직 해 보지 않았습니다.</td></tr>
+  <tr><td>API 접근 범위</td><td>허브 PC 안(127.0.0.1)에서만 접속할 수 있습니다. 대시보드는 허브와 같은 PC에서 실행해야 합니다.</td></tr>
+  <tr><td>환자 엑셀</td><td>대시보드에는 <code>records/patient info.xlsx</code>가 필요합니다. Python(openpyxl)으로 만든 파일은 대시보드의 엑셀 라이브러리가 읽지 못했습니다. Excel로 만든 실제 파일이 열리는지는 아직 확인하지 않았습니다.</td></tr>
+  <tr><td>침대 목록 관리 화면</td><td>침대 등록·사용 중지는 API(<code>/api/beds</code>)로만 할 수 있습니다. 대시보드는 환자 엑셀의 병실 구성을 그대로 씁니다.</td></tr>
+  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#4, jcoms_health_dash #1~#4를 기본 브랜치에 합쳤습니다.</td></tr>
+</table>
+
+<footer>MedicalRadar 기능정의서 · 2026‑12‑08 · 저장소: github.com/mskim-boop/MedicalRadar, github.com/mskim-boop/jcoms_health_dash</footer>
+</main>
+</body>
+</html>
