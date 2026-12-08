@@ -6,6 +6,7 @@ validation/samples captures and build/wifi/hrs-wifi-engine.exe.
 """
 import base64
 import hashlib
+import json
 import secrets
 import socket
 import ssl
@@ -631,6 +632,223 @@ class RemoteDashboardTest(ApiHarness):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class WifiFakeModule(threading.Thread):
+    """Bridge stand-in for Wi-Fi lists: reboots on C:WIFI_NETS, keeps a reachable list, reverts otherwise.
+
+    A network is reachable unless its SSID starts with NOPE; "*" keeps the password of a known SSID.
+    """
+
+    def __init__(self, port, key, serial, frames, lists=True):
+        super().__init__(daemon=True)
+        self.port, self.key, self.serial, self.frames, self.lists = port, key, serial, frames, lists
+        self.nets = {"id": "-", "list": [("office", "officepass")]}
+        self.state, self.failed, self.index = "none", "-", 0
+        self.pending = None
+        self.received = []          # C:WIFI_NETS lines
+        self.stop = threading.Event()
+        self.finished = threading.Event()
+
+    def run(self):
+        while not self.stop.is_set():
+            outcome = self.session()
+            if outcome != "reboot":
+                break
+            nets, self.pending = self.pending, None
+            reachable = [i for i, (ssid, _) in enumerate(nets["list"]) if not ssid.startswith("NOPE")]
+            if reachable:
+                self.nets, self.state, self.index = nets, "confirmed", reachable[0]
+            else:
+                time.sleep(0.5)     # 120 s on the module: no hub with that list
+                self.state, self.failed = "reverted", nets["id"]
+        self.finished.set()
+
+    def apply(self, line):
+        parts = line.split()[1:]
+        nets_id, count, rest = parts[0], int(parts[1]), parts[2:]
+        known = dict(self.nets["list"])
+        out = []
+        for i in range(count):
+            ssid = base64.b64decode(rest[2 * i]).decode()
+            pw = rest[2 * i + 1]
+            if pw == "*":
+                if ssid not in known:
+                    return "WIFI_NETS_UNKNOWN_PASSWORD"
+                pw = known[ssid]
+            elif pw == "-":
+                pw = ""
+            else:
+                pw = base64.b64decode(pw).decode()
+            out.append((ssid, pw))
+        self.pending = {"id": nets_id, "list": out}
+        return None
+
+    def status(self):
+        ssid = self.nets["list"][self.index][0]
+        base = f"HRS_WIFI1 state=BRIDGE radar=RUN configured=1 wifi=1 tls=1 ip=10.0.0.9 rssi=-48"
+        if not self.lists:
+            return base
+        return (f"{base} nets_id={self.nets['id']} nets_state={self.state} nets_failed={self.failed} "
+                f"net={self.index + 1}/{len(self.nets['list'])} ssid_b64={base64.b64encode(ssid.encode()).decode()}")
+
+    def session(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers(CIPHER)
+        ctx.set_psk_client_callback(lambda hint: (IDENTITY, self.key))
+        seq, buf = 0, b""
+        with socket.create_connection(("127.0.0.1", self.port)) as raw, ctx.wrap_socket(raw) as tls:
+            def send(channel, text):
+                nonlocal seq
+                tls.sendall(record(channel, text.encode(), seq))
+                seq += 1
+
+            def reply(cmd, line, ok=True):
+                send(1, f"{cmd}\r\n{line}\n{'Done' if ok else 'Error -1'}\nmmwDemo:/>\n")
+
+            for packet in self.frames:
+                if self.stop.is_set():
+                    return "end"
+                tls.settimeout(0.01)
+                try:
+                    buf += tls.recv(8192)
+                except (TimeoutError, ssl.SSLWantReadError, socket.timeout):
+                    pass
+                tls.settimeout(5)
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    cmd = line.decode()
+                    if cmd == "C:serialStatus":
+                        reply("serialStatus", f"serial={self.serial} provisional=0 time=host fall=0 "
+                                              f"mac=000000000002 part=app0 ota=ok build=b1d0b1d0 proto=HRS_OTA_V1")
+                    elif cmd == "C:WIFI_STATUS":
+                        reply("WIFI_STATUS", self.status())
+                    elif cmd == "C:WIFI_SCAN" and self.lists:
+                        b = lambda s: base64.b64encode(s.encode()).decode()  # noqa: E731
+                        reply("WIFI_SCAN", f"WIFI_SCAN n=3 s={b('office')},r=-48,c=6,a=1 "
+                                           f"s={b('병동 3층')},r=-61,c=11,a=1 s={b('guest')},r=-80,c=1,a=0")
+                    elif cmd.startswith("C:WIFI_NETS "):
+                        self.received.append(cmd)
+                        if not self.lists:
+                            reply("unsupported", "WIFI_BRIDGE", False)
+                            continue
+                        error = self.apply(cmd)
+                        if error:
+                            reply("WIFI_NETS", error, False)
+                            continue
+                        reply("WIFI_NETS", "WIFI_NETS_TRIAL_REBOOT")
+                        time.sleep(0.2)
+                        return "reboot"
+                tls.sendall(record(3, packet + struct.pack("<I", zlib.crc32(packet)), seq))
+                seq += 1
+                time.sleep(0.02)
+        return "end"
+
+
+class WifiTest(ApiHarness):
+    """Wi-Fi lists per module: database, sync on connect, trial outcome, refusals."""
+
+    def wifi(self, serial):
+        return self.call(f"/api/wifi?serial={serial}")[1]
+
+    def until(self, serial, check, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.wifi(serial)
+            if check(state):
+                return state
+            time.sleep(0.1)
+        self.fail(f"{serial}: {state}")
+
+    def test_lists_reach_the_module_or_fail_safely(self):
+        frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 6
+        mod = WifiFakeModule(self.port, self.key, "HRS-2026-0041", frames)
+        old = WifiFakeModule(self.port, self.key, "HRS-2026-0042", frames, lists=False)
+        mod.start(), old.start()
+        OtaTest.wait_connected(self, mod.serial), OtaTest.wait_connected(self, old.serial)
+        first = self.until(mod.serial, lambda s: s["module"] is not None)
+        self.assertIsNone(first["wanted"])
+        self.assertEqual((first["module"]["ssid"], first["module"]["rssi"], first["module"]["listId"]),
+                         ("office", -48, None))
+
+        # networks the module sees, strongest first; refused for old firmware and unknown modules
+        code, scan = self.call("/api/wifi/scan", {"serial": mod.serial}, "scan")
+        self.assertEqual(code, 200, scan)
+        self.assertEqual([(n["ssid"], n["rssi"], n["secured"]) for n in scan["networks"]],
+                         [("office", -48, True), ("병동 3층", -61, True), ("guest", -80, False)])
+        OtaTest.wait_connected(self, old.serial)
+        self.until(old.serial, lambda s: s["module"] is not None)
+        code, body = self.call("/api/wifi/scan", {"serial": old.serial}, "scan")
+        self.assertEqual((code, body.get("error")), (400, "firmware has no Wi-Fi list support"))
+        self.assertEqual(self.call("/api/wifi/scan", {"serial": "HRS-2026-0999"}, "scan")[0], 404)
+
+        # refused requests change nothing
+        for body in ({"serials": [mod.serial], "networks": []},
+                     {"serials": [mod.serial], "networks": [{"ssid": "a", "password": "short"}]},
+                     {"serials": [mod.serial], "networks": [{"ssid": f"n{i}"} for i in range(4)]},
+                     {"serials": [mod.serial], "networks": [{"ssid": "a"}, {"ssid": "a"}]},
+                     {"serials": [], "networks": [{"ssid": "a"}]}):
+            self.assertEqual(self.call("/api/wifi", body, "wifi")[0], 400, body)
+        self.assertEqual(self.call("/api/wifi", {"serials": ["HRS-2026-0999"], "networks": [{"ssid": "a"}]},
+                                   "wifi")[0], 404)
+        self.assertIsNone(self.wifi(mod.serial)["wanted"])
+
+        # a backup network first, the USB-provisioned one kept by name: the module moves to the one that works
+        code, body = self.call("/api/wifi", {"serials": [mod.serial], "networks": [
+            {"ssid": "NOPE-new", "password": "newpass123"}, {"ssid": "office"}]}, "wifi")
+        self.assertEqual(code, 200, body)
+        self.assertEqual(body[0]["wanted"]["networks"], [{"ssid": "NOPE-new", "password": "set"},
+                                                         {"ssid": "office", "password": "keep"}])
+        self.assertNotIn("newpass123", json.dumps(body))
+        applied = self.until(mod.serial, lambda s: s["wanted"]["state"] == "applied")
+        self.assertEqual(applied["module"]["listId"], applied["wanted"]["id"])
+        self.assertEqual((applied["module"]["ssid"], applied["module"]["network"], applied["module"]["count"]),
+                         ("office", 2, 2))
+        self.assertEqual(mod.nets["list"], [("NOPE-new", "newpass123"), ("office", "officepass")])
+        self.assertTrue(mod.received[0].endswith(base64.b64encode(b"office").decode() + " *"), mod.received)
+
+        # a list without a reachable network: the module goes back to the previous list, no second try
+        kept = applied["wanted"]["id"]
+        self.call("/api/wifi", {"serials": [mod.serial], "networks": [{"ssid": "NOPE-only", "password": "abcdefgh"}]},
+                  "wifi")
+        failed = self.until(mod.serial, lambda s: s["wanted"]["state"] == "failed")
+        self.assertEqual((failed["wanted"]["detail"], failed["module"]["listId"]), ("reverted", kept))
+        sent = len(mod.received)
+        self.hub.devices[mod.serial].command("C:WIFI_STATUS")
+        time.sleep(1)
+        self.assertEqual(len(mod.received), sent)
+
+        # a password the module does not know is refused by the module
+        self.call("/api/wifi", {"serials": [mod.serial], "networks": [{"ssid": "ghost"}]}, "wifi")
+        refused = self.until(mod.serial, lambda s: s["wanted"]["state"] == "failed")
+        self.assertEqual(refused["wanted"]["detail"], "WIFI_NETS_UNKNOWN_PASSWORD")
+
+        # an edited list reuses the password stored for the same SSID
+        self.call("/api/wifi", {"serials": [mod.serial], "networks": [{"ssid": "office"}, {"ssid": "NOPE-new"}]},
+                  "wifi")
+        again = self.until(mod.serial, lambda s: s["wanted"]["state"] == "applied")
+        self.assertEqual(mod.nets["list"], [("office", "officepass"), ("NOPE-new", "newpass123")])
+        self.assertEqual(again["module"]["network"], 1)
+
+        # firmware without Wi-Fi lists: marked, nothing sent
+        self.call("/api/wifi", {"serials": [old.serial], "networks": [{"ssid": "office"}]}, "wifi")
+        stale = self.until(old.serial, lambda s: s["wanted"]["state"] == "failed")
+        self.assertIn("firmware", stale["wanted"]["detail"])
+        self.assertEqual(old.received, [])
+
+        # a change on its way blocks updates and learning of that module
+        dev = self.hub.devices[mod.serial]
+        dev.wifi_push = ("deadbeef", time.monotonic())
+        self.assertIn("Wi-Fi", self.call("/api/learn", {"serial": mod.serial}, "learn")[1]["error"])
+        dev.wifi_push = None
+        devices = {d["serial"]: d for d in self.call("/api/devices")[1]}
+        self.assertEqual(devices[mod.serial]["wifi"]["rssi"], -48)
+        kinds = [e["kind"] for e in self.call(f"/api/events?serial={mod.serial}&kind=")[1]]
+        self.assertTrue({"wifi_sent", "wifi_applied", "wifi_reverted", "wifi_failed"} <= set(kinds), kinds)
+        mod.stop.set(), old.stop.set()
+        mod.finished.wait(30), old.finished.wait(30)
 
 
 class LearnTest(ApiHarness):

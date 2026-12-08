@@ -261,8 +261,23 @@
   <tr><td><code>ota_confirmed</code></td><td>새 펌웨어 확정</td><td>칸, 빌드, 파일명</td><td><code>app0 build=d3a8718e firmware.bin</code></td></tr>
   <tr><td><code>ota_rolled_back</code></td><td>이전 펌웨어로 자동 복귀</td><td>시험한 칸 → 현재 칸</td><td><code>app1 -&gt; app0</code></td></tr>
   <tr><td><code>ota_failed</code></td><td>전송 또는 검사 실패</td><td>실패 사유</td><td><code>OTA_END: OTA_SHA_MISMATCH</code></td></tr>
+  <tr><td><code>wifi_sent</code></td><td>모듈에 Wi‑Fi 목록을 보냄</td><td>목록 ID, SSID 목록 (암호 없음)</td><td><code>c52e3536 ward-3f, jcoms_health</code></td></tr>
+  <tr><td><code>wifi_applied</code></td><td>모듈이 그 목록으로 허브에 다시 붙어 확정</td><td>목록 ID, 지금 쓰는 SSID</td><td><code>c52e3536 jcoms_health</code></td></tr>
+  <tr><td><code>wifi_reverted</code></td><td>새 목록으로 120초 안에 허브에 못 붙어 이전 목록으로 복귀</td><td>목록 ID</td><td><code>4565c951</code></td></tr>
+  <tr><td><code>wifi_failed</code></td><td>모듈이 거부하거나 응답 없음, 옛 펌웨어</td><td>목록 ID, 사유</td><td><code>e84f5c4a WIFI_NETS_STORE_FAILED</code></td></tr>
 </table>
 <p>첫 DB 구조에서 쓰던 <code>assigned</code> 사건은 이전 기록에만 남아 있습니다.</p>
+
+<h3>4.10 module_wifi — 모듈별 Wi‑Fi 목록</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th></tr>
+  <tr><td><code>serial</code></td><td>TEXT, 기본키</td><td>모듈 시리얼</td></tr>
+  <tr><td><code>nets_id</code></td><td>TEXT, 필수</td><td>목록 ID(16진수 8자리). 저장할 때마다 새로 만들고 모듈도 이 ID를 기억합니다</td></tr>
+  <tr><td><code>networks</code></td><td>TEXT(JSON), 필수</td><td><code>[{"ssid","password"}]</code> 1~3개, 시도 순서. <code>password</code> null은 모듈이 가진 암호 유지, <code>""</code>는 암호 없는 망. <b>암호가 들어 있으므로 DB 파일은 허브 PC 밖으로 내보내지 않습니다.</b> API는 암호를 돌려주지 않습니다(<code>set</code>/<code>keep</code>/<code>open</code>으로만 표시)</td></tr>
+  <tr><td><code>state</code></td><td>TEXT, 필수</td><td><code>pending</code>(아직 안 보냄, 모듈 꺼짐 등) → <code>applying</code>(보냄, 모듈이 재시작해 시험 중) → <code>applied</code> | <code>failed</code></td></tr>
+  <tr><td><code>detail</code></td><td>TEXT</td><td><code>applied</code>면 쓰는 SSID, <code>failed</code>면 사유: <code>reverted</code>, <code>no answer</code>, <code>firmware has no Wi-Fi list support</code>, 모듈 응답(<code>WIFI_NETS_UNKNOWN_PASSWORD</code>, <code>WIFI_NETS_STORE_FAILED</code> 등)</td></tr>
+  <tr><td><code>updated_at</code> / <code>applied_at</code></td><td>TEXT</td><td>저장 시각 / 확정 시각</td></tr>
+</table>
 
 <h3>4.7 1분 집계 (<code>/api/history?step=60</code>)</h3>
 <p>별도 테이블 없이 조회할 때 계산합니다. 시각은 분 단위(<code>…:00</code>)입니다. 재실은 1분 안에 재실이 한 번이라도 있으면 재실, 없고 공실이 있으면 공실, 둘 다 없으면 판정중입니다. 심박·호흡은 값이 있는 초들의 평균(소수 1자리)이고, 낙상은 1분 안에 한 번이라도 있으면 1입니다.</p>
@@ -302,6 +317,9 @@
   <tr><td><code>POST /api/ota</code> / <code>GET /api/ota?serial=</code></td><td>무선 업데이트 시작 / 진행 상황 조회 (6장)</td></tr>
   <tr><td><code>POST /api/ota/all</code> / <code>GET /api/ota/all</code></td><td><code>{"path"}</code>: 병원 전체 모듈을 한 대씩 차례로 업데이트 / 진행 상황 조회 (6.1)</td></tr>
   <tr><td><code>POST /api/firmware</code></td><td>펌웨어 <code>.bin</code> 원본(<code>application/octet-stream</code>, <code>X-File-Name</code>)을 허브 PC의 DB 폴더 <code>firmware\</code>에 저장하고 <code>{"path","sha256","size"}</code>를 돌려줌. 다른 PC의 대시보드가 자기 PC의 파일로 업데이트할 때 씀</td></tr>
+  <tr><td><code>GET /api/wifi?serial=</code></td><td>모듈 Wi‑Fi: 저장된 목록(암호 제외)과 모듈이 마지막으로 보고한 상태(지금 SSID, 목록에서 몇 번째, 신호 dBm, IP, 목록 ID, NVS 사용량). <code>serial</code> 없으면 모든 모듈 (6.3)</td></tr>
+  <tr><td><code>POST /api/wifi</code></td><td><code>{"serials":[...],"networks":[{"ssid","password"}]}</code>: 1~3개 Wi‑Fi를 시도 순서대로 저장. <code>password</code>를 빼면 기존 암호 유지(허브에 저장된 같은 SSID 암호, 없으면 모듈이 가진 암호), <code>""</code>는 암호 없는 망, 그 밖에는 8~63자 또는 16진수 64자리 (6.3)</td></tr>
+  <tr><td><code>POST /api/wifi/scan</code></td><td><code>{"serial"}</code>: 모듈이 자기 자리에서 보이는 Wi‑Fi를 검색해 <code>[{"ssid","rssi","channel","secured"}]</code>를 신호 센 순서로 돌려줌(같은 이름은 가장 센 것 하나, 최대 16개, 약 5초). 옛 펌웨어·연결 안 됨·업데이트/학습/Wi‑Fi 변경 중이면 거부 (6.3)</td></tr>
   <tr><td><code>POST /api/learn</code> / <code>GET /api/learn?serial=</code></td><td><code>{"serial","geometry":{"height","left","right","front","back","margin","bed_height"}}</code>(미터): 빈방 학습 시작 / 마지막 학습 결과와 지금 프로필의 침대 배치 조회 (6.2)</td></tr>
 </table>
 <div class="note">POST 요청에는 <code>Content-Type: application/json</code>과 <code>X-MedicalRadar-Action: &lt;경로 마지막 이름&gt;</code> 헤더가 있어야 합니다. 없으면 403으로 거부합니다(웹페이지에서 몰래 보내는 요청 방지). 본문은 <code>Content-Length</code>를 붙여 보내야 합니다. 길이 없이 나눠 보내는(chunked) 본문은 빈 요청으로 처리됩니다.</div>
@@ -352,6 +370,20 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>침대 배치</td><td>천장 설치 전용(기울기 −90° 고정). 레이더 높이, 침대 왼쪽·오른쪽·앞·뒤, 여유 폭, 침대 높이(미터). 보내지 않은 값은 지금 프로필 값을 씁니다.</td></tr>
   <tr><td>실패</td><td>프레임이 빠지거나(번호 끊김, CRC 오류) 모듈 연결이 끊기면 실패로 끝나고 기존 프로필은 그대로입니다.</td></tr>
   <tr><td>기록</td><td>DB 폴더 <code>learn/&lt;시리얼&gt;_&lt;시각&gt;/</code>에 원신호(<code>uart.bin</code>), 프레임 시각, 학습 프로필, 결과를 남깁니다. 이벤트 <code>learn_started</code>, <code>learned</code>, <code>learn_failed</code>.</td></tr>
+</table>
+
+<h3>6.3 모듈별 Wi‑Fi 변경</h3>
+<p>대시보드 호실 설정 → 배경 학습 탭의 <b>Wi‑Fi 설정</b>, 또는 전체 설정 → <b>모듈 Wi‑Fi</b>(여러 대 한꺼번에)에서 바꿉니다(<code>server/hub_wifi.py</code>, 펌웨어 <code>C:WIFI_NETS</code>).</p>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>여러 Wi‑Fi</td><td>모듈은 Wi‑Fi를 최대 3개 순서대로 기억합니다. 20초 동안 Wi‑Fi에 못 붙거나, Wi‑Fi는 붙었는데 60초 동안 허브에 닿지 못하면 다음 Wi‑Fi로 넘어갑니다. Wi‑Fi가 1개면 같은 Wi‑Fi에 다시 접속합니다. 병원 Wi‑Fi 암호를 바꿀 때는 새 Wi‑Fi를 예비로 먼저 넣어 두면 현장 작업이 없습니다.</td></tr>
+  <tr><td>적용 절차</td><td>DB에 저장 → 모듈이 접속해 있으면 바로, 꺼져 있으면 다음 접속 때 허브가 목록을 보냄 → 모듈이 재시작해 새 목록으로 시험 → 120초 안에 허브에 다시 붙어 명령을 받으면 확정(<code>applied</code>), 못 붙으면 이전 목록으로 스스로 재시작(<code>failed</code>, <code>reverted</code>). 시험 중 전원이 꺼져도 다음 부팅은 이전 목록입니다.</td></tr>
+  <tr><td>재시도</td><td>실패한 목록은 고쳐서 다시 저장할 때까지 보내지 않습니다. 옛 펌웨어 모듈에는 보내지 않고 "펌웨어 업데이트 필요"로 표시합니다.</td></tr>
+  <tr><td>동시 작업</td><td>Wi‑Fi 변경 중에는 그 모듈의 업데이트·학습을 거부하고, 업데이트 시험 중에는 Wi‑Fi 변경을 거부합니다.</td></tr>
+  <tr><td>신호 세기</td><td>허브가 30초마다 모듈에 묻습니다(<code>C:WIFI_STATUS</code>). 대시보드는 −60 dBm 이상 강함, −70 보통, −80 약함, 그 아래 매우 약함으로 표시합니다.</td></tr>
+  <tr><td>저장 공간</td><td>모듈 설정 영역(NVS 20 KB)에 제조사 펌웨어가 남긴 설정(<code>eeprom</code>, <code>bedfall</code>)이 크게 남아 있을 수 있습니다. 목록을 저장할 자리가 없으면 Wi‑Fi 드라이버가 예전에 저장한 접속 정보 사본(<code>nvs.net80211</code>, 이 펌웨어는 쓰지 않음)만 지우고 다시 시도합니다. 제조사 설정은 건드리지 않습니다.</td></tr>
+  <tr><td>주변 Wi‑Fi 검색</td><td>Wi‑Fi 설정 창의 <b>주변 Wi‑Fi 검색</b>(<code>C:WIFI_SCAN</code>). 모듈이 설치된 자리에서 보이는 Wi‑Fi와 신호를 보여 주고, 누르면 목록 칸에 채웁니다. 검색하는 몇 초 동안 모듈 무선이 다른 채널을 돌아 데이터가 잠깐 멈추므로 허브는 그동안 연결을 끊지 않고 기다립니다. 측정은 이어집니다. 한글 SSID는 UTF‑8, 아니면 EUC‑KR로 읽습니다.</td></tr>
+  <tr><td>허브 주소</td><td>허브 IP·포트·키는 아직 USB로만 바꿉니다.</td></tr>
 </table>
 
 <!-- ===================================================== -->
@@ -425,7 +457,10 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>빈방 학습 (가짜 모듈)</td><td>정상 학습·새 프로필 적용·재접속, 거부 조건, 연결 끊김 실패 (<code>LearnTest</code>)</td><td class="ok">통과</td></tr>
   <tr><td>빈방 학습 (COM3 실기)</td><td>대시보드 배경 학습 탭에서 302‑1, 천장 290 cm</td><td class="ok">2회 모두 180프레임 무누락, 새 프로필로 즉시 계산</td></tr>
   <tr><td>병원 전체 업데이트 (가짜 모듈)</td><td>순차 확정·미지원 건너뜀·끊김 건너뜀·복귀 시 중단 (<code>RolloutTest</code>)</td><td class="ok">통과 (허브 테스트 10개)</td></tr>
-  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">50개 통과, 실기값 표시·경보·학습 확인</td></tr>
+  <tr><td>Wi‑Fi 목록 (가짜 모듈)</td><td>예비 Wi‑Fi로 넘어감, 복귀 후 재시도 안 함, 모르는 암호 거부, 암호 재사용, 옛 펌웨어, 입력 검사 (<code>WifiTest</code>)</td><td class="ok">통과 (허브 테스트 13개)</td></tr>
+  <tr><td>Wi‑Fi 목록 (COM3 실기)</td><td>[없는 Wi‑Fi, jcoms_health] 저장 / [없는 Wi‑Fi]만 저장</td><td class="ok">25초 만에 2번째 Wi‑Fi로 확정 / 145초 뒤 이전 목록으로 복귀, 재전송 없음</td></tr>
+  <tr><td>주변 Wi‑Fi 검색 (COM3 실기)</td><td>허브 API로 4회 연속, 원격 PC 대시보드에서 1회</td><td class="ok">4.5~4.8초, 16개, 연결 끊김 없음</td></tr>
+  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">60개 통과, 실기값 표시·경보·학습 확인</td></tr>
   <tr><td>심박 정확도 (Garmin 대비)</td><td>1,015초 비교</td><td class="tbd">평균 92.3%, HRS가 약 5.9 BPM 낮음, r = 0.009</td></tr>
 </table>
 
@@ -444,7 +479,8 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>API 접근 범위</td><td>기본은 허브 PC 안에서만 접속합니다. <code>--api-allow</code>에 적은 IP의 PC에서도 대시보드를 쓸 수 있습니다. API에는 로그인이 없으므로 허용 IP는 병원 내부 PC로만 한정해야 하고, 통신은 암호화되지 않습니다(병원 내부망 전제).</td></tr>
   <tr><td>환자 엑셀</td><td>대시보드에는 <code>records/patient info.xlsx</code>가 필요합니다. Python(openpyxl)으로 만든 파일은 대시보드의 엑셀 라이브러리가 읽지 못했습니다. Excel로 만든 실제 파일이 열리는지는 아직 확인하지 않았습니다.</td></tr>
   <tr><td>침대 목록 관리 화면</td><td>침대 등록·사용 중지는 API(<code>/api/beds</code>)로만 할 수 있습니다. 대시보드는 환자 엑셀의 병실 구성을 그대로 씁니다.</td></tr>
-  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#4, jcoms_health_dash #1~#4를 기본 브랜치에 합쳤습니다.</td></tr>
+  <tr><td>모듈 전원</td><td>PC USB 포트 전원만으로는 Wi‑Fi 송신 때 전압이 떨어져 모듈이 재시작했습니다(brownout). 5 V 2 A 이상 어댑터를 써야 합니다.</td></tr>
+  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#6, jcoms_health_dash #1~#6을 기본 브랜치에 합쳤습니다.</td></tr>
 </table>
 
 <footer>MedicalRadar 기능정의서 · 2026‑12‑08 · 저장소: github.com/mskim-boop/MedicalRadar, github.com/mskim-boop/jcoms_health_dash</footer>

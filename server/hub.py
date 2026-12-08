@@ -51,6 +51,7 @@ class TlsStream:
 
     def __init__(self, tls, idle):
         self.tls, self.idle, self.lock, self.buffer = tls, idle, threading.Lock(), bytearray()
+        self.quiet_until = 0.0   # monotonic time until which silence is expected (Wi-Fi scan)
 
     def _recv(self):
         self.tls.setblocking(False)
@@ -77,7 +78,7 @@ class TlsStream:
             if chunk:
                 self.buffer += chunk
                 deadline = time.monotonic() + self.idle
-            elif time.monotonic() > deadline:
+            elif time.monotonic() > max(deadline, self.quiet_until):
                 raise TimeoutError("The read operation timed out")
         out = bytes(self.buffer[:n])
         del self.buffer[:n]
@@ -110,6 +111,9 @@ class Device:
         self.fields = {}          # last serialStatus (part, ota, build, proto ...)
         self.ota = None           # running OtaJob
         self.learn = None         # running LearnJob (empty-room learning)
+        self.wifi = {}            # last C:WIFI_STATUS (hub_wifi.py)
+        self.wifi_push = None     # (list id, monotonic time) of a Wi-Fi list sent and not yet answered
+        self.wifi_scan = None     # {event, result} of a C:WIFI_SCAN waiting for its answer
         self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
@@ -194,6 +198,11 @@ class Device:
             except OSError:
                 return False
 
+    def wifi_busy(self):
+        from hub_wifi import PUSH_WAIT
+        push = self.wifi_push
+        return bool(push) and time.monotonic() - push[1] < PUSH_WAIT
+
     def close(self):
         self.engine.kill()
 
@@ -212,6 +221,8 @@ class Hub:
         self.ota_jobs = {}        # serial -> last OtaJob
         self.learn_jobs = {}      # serial -> last LearnJob
         self.rollout = None       # last hospital-wide update (hub_rollout.py)
+        from hub_wifi import WifiSync
+        self.wifi = WifiSync(self)
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
 
     # ---- devices ----
@@ -275,6 +286,8 @@ class Hub:
             raise ValueError("an update of this module is already running")
         if dev.learn is not None:
             raise ValueError("empty-room learning of this module is running")
+        if dev.wifi_busy():
+            raise ValueError("a Wi-Fi change of this module is in progress")
         if data is None:
             try:
                 data = Path(path).read_bytes()
@@ -309,6 +322,8 @@ class Hub:
             raise LookupError("module is not connected")
         if dev.ota is not None or dev.learn is not None:
             raise ValueError("an update or a learning run of this module is already running")
+        if dev.wifi_busy():
+            raise ValueError("a Wi-Fi change of this module is in progress")
         current = self.store.installations(serial=serial, current=True) if self.store else []
         if not current:
             raise ValueError("install the module on a bed first")
@@ -331,6 +346,7 @@ class Hub:
             with self.lock:
                 devices = list(self.devices.values())
             rows = [row for dev in devices if (row := dev.summary(now, wall))]
+            self.wifi.poll(devices, wall)
             with self.lock:
                 self.latest.update((row["serial"], row) for row in rows)
             if self.store and rows:
@@ -383,6 +399,7 @@ class Hub:
         self.event(dev, "connected", address)
         if dev.ota is not None:
             dev.ota.on_hello(fields)
+        dev.command("C:WIFI_STATUS")      # Wi-Fi list and signal; the hub may bring the list up to date
         last_seq = None
         try:
             while (rec := read_record(stream)) is not None:
@@ -411,6 +428,14 @@ class Hub:
                         dev.fields = {**dev.fields, "ota": "ok"}
                     if (job := dev.ota) is not None:
                         job.on_record(channel, payload)
+                elif channel == 1 and payload.startswith(b"WIFI_SCAN"):
+                    self.wifi.on_scan(dev, payload)
+                elif channel == 1 and payload.startswith(b"WIFI_STATUS"):
+                    self.wifi.on_status(dev, payload)
+                elif channel == 1 and payload.startswith(b"WIFI_NETS"):
+                    self.wifi.on_reply(dev, payload)
+                elif channel == 0 and payload.startswith(b"WIFI_NETS_CONFIRMED"):
+                    dev.command("C:WIFI_STATUS")
                 elif self.legacy_device() is dev:
                     self.broadcast(channel, payload)
         finally:

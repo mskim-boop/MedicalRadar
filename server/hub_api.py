@@ -27,6 +27,12 @@ POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4,
                       "back": 1, "margin": 0.8, "bed_height": 0.3}}   empty-room learning (hub_learn.py);
                       geometry in metres, omitted values from the current profile
 GET  /api/learn?serial=                last learning run of the module and the current profile's geometry
+GET  /api/wifi?serial=                 Wi-Fi networks of a module: the wanted list (no passwords) and what the
+                                       module reports (network in use, signal); without serial: every module
+POST /api/wifi       {"serials": [...], "networks": [{"ssid": "...", "password": "..."}]}   1-3 networks in
+                      the order the module tries them; a password left out keeps the known one, "" is an open
+                      network. The hub brings each module to this list (hub_wifi.py), now or when it connects.
+POST /api/wifi/scan  {"serial": "..."}   networks the module sees: [{ssid, rssi, channel, secured}] strongest first
 
 POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>", with a
 Content-Length (a chunked body is read as empty).
@@ -46,6 +52,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from hub_learn import GEOMETRY, geometry_of
+from hub_wifi import check_networks, merge_passwords, module_view, new_id, public
 from hub_ota import SLOT_BYTES, check_image
 from hub_store import FIELDS, MOUNTS, hrp2_sha
 
@@ -127,8 +134,19 @@ class Api:
                         "label": label(d), "online": bool(dev and dev.online(now)), "lastSeen": d["last_seen"],
                         "lastIp": d["last_ip"], "profileSha": d["profile_sha"],
                         "installation": installation(d, "installation_"),
-                        "firmware": {k: dev.fields.get(k) for k in ("part", "ota", "build", "proto")} if dev else None})
+                        "firmware": {k: dev.fields.get(k) for k in ("part", "ota", "build", "proto")} if dev else None,
+                        "wifi": module_view(dev, now)})
         return out
+
+    def wifi(self, serial):
+        wanted = self.store.wifi_get(serial)
+        with self.hub.lock:
+            dev = self.hub.devices.get(serial)
+        return {"serial": serial,
+                "wanted": None if wanted is None else {**{k: wanted[k] for k in ("id", "state", "detail", "updatedAt",
+                                                                                   "appliedAt")},
+                                                       "networks": public(wanted["networks"])},
+                "module": module_view(dev, time.monotonic())}
 
     def beds(self):
         now, live = time.monotonic(), self.connected()
@@ -219,6 +237,13 @@ class Api:
             start, end, limit = self.span(query)
             kind = (query.get("kind") or [None])[0]
             return self.store.events(self.serial_for(query) or None, start, end, kind, min(limit, 10000))
+        if path == "/api/wifi":
+            serial = (query.get("serial") or [None])[0]
+            if serial is not None:
+                if serial not in {d["serial"] for d in self.store.devices()}:
+                    raise LookupError("unknown module")
+                return self.wifi(serial)
+            return [self.wifi(d["serial"]) for d in self.store.devices()]
         if path == "/api/ota/all":
             if self.hub.rollout is None:
                 raise LookupError("no hospital-wide update since the hub started")
@@ -257,6 +282,35 @@ class Api:
             return {"ok": True, "id": bed_id}
         if path == "/api/ota/all":
             return self.hub.start_rollout(str(body.get("path", "")))
+        if path == "/api/wifi/scan":
+            serial = str(body.get("serial", ""))
+            with self.hub.lock:
+                dev = self.hub.devices.get(serial)
+            if dev is None:
+                if serial in {d["serial"] for d in self.store.devices()}:
+                    raise ValueError("module is not connected")
+                raise LookupError("unknown module")
+            return {"serial": serial, "networks": self.hub.wifi.scan(dev),
+                    "at": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if path == "/api/wifi":
+            serials = body.get("serials", [body.get("serial")] if body.get("serial") else None)
+            if not isinstance(serials, list) or not serials or not all(isinstance(s, str) for s in serials):
+                raise ValueError("serials: a list of module serials")
+            known = {d["serial"] for d in self.store.devices()}
+            unknown = [s for s in serials if s not in known]
+            if unknown:
+                raise LookupError(f"unknown modules: {', '.join(unknown)}")
+            networks = check_networks(body.get("networks"))
+            out = []
+            for serial in dict.fromkeys(serials):
+                old = self.store.wifi_get(serial)
+                self.store.wifi_set(serial, new_id(), merge_passwords(networks, old and old["networks"]))
+                with self.hub.lock:
+                    dev = self.hub.devices.get(serial)
+                if dev is not None and dev.tls is not None:
+                    dev.command("C:WIFI_STATUS")     # the answer starts the change
+                out.append(self.wifi(serial))
+            return out
         serial = serial_of(body)
         if path == "/api/install":
             room, bed = bed_of(body)
