@@ -20,15 +20,22 @@ GET  /api/ota?serial=                  progress / result of the last update of a
 POST /api/ota/all    {"path": "C:/.../firmware.bin"}   update every module of the hospital, one after another,
                       stopping at the first failure or roll-back (hub_rollout.py)
 GET  /api/ota/all                      progress / result of the last hospital-wide update
+POST /api/firmware   raw .bin body (Content-Type: application/octet-stream, X-File-Name: name.bin)
+                      keeps the image on the hub PC and answers {"path", "sha256", "size"} for /api/ota*,
+                      so a dashboard on another PC can update modules with a file of its own PC
 POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4, "right": 0.4, "front": -1,
                       "back": 1, "margin": 0.8, "bed_height": 0.3}}   empty-room learning (hub_learn.py);
                       geometry in metres, omitted values from the current profile
 GET  /api/learn?serial=                last learning run of the module and the current profile's geometry
 
-POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>".
+POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>", with a
+Content-Length (a chunked body is read as empty).
+The API listens on 127.0.0.1 only, unless the hub is started with --api-bind and --api-allow: then the
+listed addresses (dashboards on other PCs of the hospital LAN) may call it too; every other address gets 403.
 Times are local "YYYY-MM-DD HH:MM:SS".
 """
 import contextlib
+import hashlib
 import json
 import re
 import threading
@@ -39,6 +46,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from hub_learn import GEOMETRY, geometry_of
+from hub_ota import SLOT_BYTES, check_image
 from hub_store import FIELDS, MOUNTS, hrp2_sha
 
 SERIAL = re.compile(r"^HRS-(\d{4}-\d{4}|[0-9A-F]{6})$")
@@ -104,6 +112,7 @@ def values_of(body):
 class Api:
     def __init__(self, hub, store):
         self.hub, self.store = hub, store
+        self.firmware_dir = Path(store.path).parent / "firmware"   # uploaded images (POST /api/firmware)
 
     def connected(self):
         with self.hub.lock:
@@ -290,10 +299,39 @@ class Api:
         raise LookupError("not found")
 
 
-def serve(api, port=8770, host="127.0.0.1"):
+LOOPBACK = {"127.0.0.1", "::1"}
+
+
+def save_firmware(directory, data, name):
+    """Keep an uploaded image under <db dir>/firmware/ and return its API answer."""
+    check_image(data)
+    sha = hashlib.sha256(data).hexdigest()
+    stem = re.sub(r"[^A-Za-z0-9._-]", "_", Path(name or "firmware.bin").stem)[:60] or "firmware"
+    path = Path(directory) / f"{stem}-{sha[:12]}.bin"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if not path.is_file():
+        tmp = path.with_suffix(".part")
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    return {"path": str(path), "sha256": sha, "size": len(data)}
+
+
+def serve(api, port=8770, host="127.0.0.1", allow=()):
+    """JSON API. Callers other than this PC must be in [allow] (IP addresses)."""
+    allowed = LOOPBACK | {str(a) for a in allow}
+    if host not in LOOPBACK and not allow:
+        raise ValueError("listening beyond this PC needs --api-allow with the dashboard PCs' addresses")
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
+
+        def permitted(self):
+            client = self.client_address[0].removeprefix("::ffff:")
+            if client in allowed:
+                return True
+            self.send(403, {"error": f"{client} may not use this hub; add it to --api-allow"})
+            return False
 
         def send(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -315,14 +353,31 @@ def serve(api, port=8770, host="127.0.0.1"):
                 self.send(500, {"error": str(error)})
 
         def do_GET(self):
+            if not self.permitted():
+                return
             url = urlparse(self.path)
             self.handle_call(lambda: api.get(url.path, parse_qs(url.query)))
 
         def do_POST(self):
             url = urlparse(self.path)
             action = url.path.rsplit("/", 1)[-1]
+            length = int(self.headers.get("Content-Length", 0) or 0)
+            limit = SLOT_BYTES if url.path == "/api/firmware" else 4096
+            if length > limit:
+                self.send(413, {"error": f"body larger than {limit} bytes"})
+                self.close_connection = True
+                return
             # read the body first: answering with unread data makes Windows reset the connection
-            body = self.rfile.read(min(int(self.headers.get("Content-Length", 0)), 4096))
+            body = self.rfile.read(length)
+            if not self.permitted():
+                return
+            if url.path == "/api/firmware":
+                if (self.headers.get("X-MedicalRadar-Action") != "firmware" or
+                        not self.headers.get("Content-Type", "").startswith("application/octet-stream")):
+                    self.send(403, {"error": "missing X-MedicalRadar-Action or octet-stream content type"})
+                    return
+                self.handle_call(lambda: save_firmware(api.firmware_dir, body, self.headers.get("X-File-Name")))
+                return
             if (self.headers.get("X-MedicalRadar-Action") != action or
                     not self.headers.get("Content-Type", "").startswith("application/json")):
                 self.send(403, {"error": "missing X-MedicalRadar-Action or JSON content type"})

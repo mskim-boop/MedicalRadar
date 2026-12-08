@@ -263,7 +263,8 @@ class Hub:
             pass
         return True
 
-    def start_ota(self, serial, path):
+    def start_ota(self, serial, path, data=None):
+        """Update one module with the image at [path] ([data]: its bytes, already read)."""
         with self.lock:
             dev = self.devices.get(serial)
         if dev is None or dev.tls is None:
@@ -274,10 +275,11 @@ class Hub:
             raise ValueError("an update of this module is already running")
         if dev.learn is not None:
             raise ValueError("empty-room learning of this module is running")
-        try:
-            data = Path(path).read_bytes()
-        except OSError as error:
-            raise ValueError(f"cannot read {path}: {error.strerror}") from None
+        if data is None:
+            try:
+                data = Path(path).read_bytes()
+            except OSError as error:
+                raise ValueError(f"cannot read {path}: {error.strerror}") from None
         check_image(data)
         job = OtaJob(self, dev, data, Path(path).name)
         dev.ota = self.ota_jobs[serial] = job
@@ -528,6 +530,10 @@ def build_parser():
     p.add_argument("--legacy-serial")
     p.add_argument("--db", type=Path, default=DEFAULT_DB, help="SQLite file (measurements, events, modules)")
     p.add_argument("--api-port", type=int, default=8770, help="local JSON API for the dashboard (0 = off)")
+    p.add_argument("--api-bind", default="127.0.0.1",
+                   help="address of the dashboard API (e.g. 192.168.0.4 for dashboards on other PCs)")
+    p.add_argument("--api-allow", default="",
+                   help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
     return p
 
 
@@ -536,8 +542,10 @@ def main(argv=None):
     store = Store(args.db)
     hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store)
     if args.api_port:
-        serve(Api(hub, store), args.api_port)
-        print(f"dashboard API http://127.0.0.1:{args.api_port}/api/live", flush=True)
+        allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
+        serve(Api(hub, store), args.api_port, args.api_bind, allow)
+        print(f"dashboard API http://{args.api_bind}:{args.api_port}/api/live"
+              + (f" (also for {', '.join(allow)})" if allow else ""), flush=True)
     threading.Thread(target=hub.serve_legacy, args=(args.legacy_port,), daemon=True).start()
     try:
         hub.listen(args.bind, args.port, key_bytes(args.key_file))

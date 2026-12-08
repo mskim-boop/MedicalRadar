@@ -95,7 +95,7 @@ class Rollout(threading.Thread):
             self._set(module, state="skipped", reason="busy")
             return True
         try:
-            self.hub.start_ota(serial, str(self.path))
+            self.hub.start_ota(serial, str(self.path), self.data)   # the image checked at the start
         except (LookupError, ValueError) as error:   # went away or got busy just now
             self._set(module, state="skipped", reason=str(error))
             return True
