@@ -638,6 +638,8 @@ class WifiFakeModule(threading.Thread):
     """Bridge stand-in for Wi-Fi lists: reboots on C:WIFI_NETS, keeps a reachable list, reverts otherwise.
 
     A network is reachable unless its SSID starts with NOPE; "*" keeps the password of a known SSID.
+    C:HUB_ADDR: an address in `elsewhere` is another hub (the module moves there and does not come back);
+    any other address is unreachable (the module comes back and reports it as failed).
     """
 
     def __init__(self, port, key, serial, frames, lists=True):
@@ -646,13 +648,24 @@ class WifiFakeModule(threading.Thread):
         self.nets = {"id": "-", "list": [("office", "officepass")]}
         self.state, self.failed, self.index = "none", "-", 0
         self.pending = None
-        self.received = []          # C:WIFI_NETS lines
+        self.received = []          # C:WIFI_NETS and C:HUB_ADDR lines
+        self.hub_addr = f"127.0.0.1:{port}"
+        self.hub_state, self.hub_failed, self.hub_next = "none", "-", None
+        self.elsewhere = set()      # addresses where another hub runs
         self.stop = threading.Event()
         self.finished = threading.Event()
 
     def run(self):
         while not self.stop.is_set():
             outcome = self.session()
+            if outcome == "hub":
+                target, self.hub_next = self.hub_next, None
+                if target in self.elsewhere:
+                    self.hub_addr, self.hub_state = target, "confirmed"
+                    break               # talking to the other hub now
+                time.sleep(0.5)         # 120 s on the module: nothing answers there
+                self.hub_state, self.hub_failed = "reverted", target
+                continue
             if outcome != "reboot":
                 break
             nets, self.pending = self.pending, None
@@ -690,7 +703,8 @@ class WifiFakeModule(threading.Thread):
         if not self.lists:
             return base
         return (f"{base} nets_id={self.nets['id']} nets_state={self.state} nets_failed={self.failed} "
-                f"net={self.index + 1}/{len(self.nets['list'])} ssid_b64={base64.b64encode(ssid.encode()).decode()}")
+                f"net={self.index + 1}/{len(self.nets['list'])} ssid_b64={base64.b64encode(ssid.encode()).decode()} "
+                f"hub={self.hub_addr} hub_state={self.hub_state} hub_failed={self.hub_failed}")
 
     def session(self):
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -729,6 +743,16 @@ class WifiFakeModule(threading.Thread):
                         b = lambda s: base64.b64encode(s.encode()).decode()  # noqa: E731
                         reply("WIFI_SCAN", f"WIFI_SCAN n=3 s={b('office')},r=-48,c=6,a=1 "
                                            f"s={b('병동 3층')},r=-61,c=11,a=1 s={b('guest')},r=-80,c=1,a=0")
+                    elif cmd.startswith("C:HUB_ADDR "):
+                        self.received.append(cmd)
+                        if not self.lists:
+                            reply("unsupported", "WIFI_BRIDGE", False)
+                            continue
+                        host, port = cmd.split()[1:]
+                        self.hub_next = f"{host}:{port}"
+                        reply("HUB_ADDR", "HUB_ADDR_TRIAL_REBOOT")
+                        time.sleep(0.2)
+                        return "hub"
                     elif cmd.startswith("C:WIFI_NETS "):
                         self.received.append(cmd)
                         if not self.lists:
@@ -849,6 +873,98 @@ class WifiTest(ApiHarness):
         self.assertTrue({"wifi_sent", "wifi_applied", "wifi_reverted", "wifi_failed"} <= set(kinds), kinds)
         mod.stop.set(), old.stop.set()
         mod.finished.wait(30), old.finished.wait(30)
+
+
+class HubAddressTest(ApiHarness):
+    """Moving modules to another hub address: checks, trial outcome, modules that moved away."""
+
+    def address(self, serial):
+        return self.call(f"/api/hub-address?serial={serial}")[1]
+
+    def until(self, serial, check, timeout=20):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.address(serial)
+            if check(state):
+                return state
+            time.sleep(0.1)
+        self.fail(f"{serial}: {state}")
+
+    def test_move_revert_and_checks(self):
+        import hub_wifi
+        frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 6
+        mod = WifiFakeModule(self.port, self.key, "HRS-2026-0051", frames)
+        old = WifiFakeModule(self.port, self.key, "HRS-2026-0052", frames, lists=False)
+        other = socket.create_server(("127.0.0.1", 0))   # stands in for a hub on another address
+        elsewhere = f"127.0.0.1:{other.getsockname()[1]}"
+        mod.elsewhere.add(elsewhere)
+        mod.start(), old.start()
+        OtaTest.wait_connected(self, mod.serial), OtaTest.wait_connected(self, old.serial)
+        here = self.until(mod.serial, lambda s: s["module"] is not None and s["module"]["hub"])
+        self.assertEqual((here["wanted"], here["module"]["hub"]), (None, f"127.0.0.1:{self.port}"))
+
+        # bad input; an address where nothing answers is refused unless forced
+        for body in ({"serials": [mod.serial], "address": "300.1.1.1", "port": 55011},
+                     {"serials": [mod.serial], "address": "0.1.1.1", "port": 55011},
+                     {"serials": [mod.serial], "address": "192.168.0.4", "port": 0},
+                     {"serials": [], "address": "192.168.0.4", "port": 55011}):
+            self.assertEqual(self.call("/api/hub-address", body, "hub-address")[0], 400, body)
+        sock = socket.create_server(("127.0.0.1", 0))
+        closed = sock.getsockname()[1]
+        sock.close()
+        code, body = self.call("/api/hub-address", {"serials": [mod.serial], "address": "10.255.255.1",
+                                                    "port": closed}, "hub-address")
+        self.assertEqual(code, 400)
+        self.assertIn("nothing answers", body["error"])
+        self.assertIsNone(self.address(mod.serial)["wanted"])
+
+        # forced to an address with no hub: the module comes back and reports it; no second try
+        nowhere = f"10.255.255.1:{closed}"
+        self.call("/api/hub-address", {"serials": [mod.serial], "address": "10.255.255.1", "port": closed,
+                                       "force": True}, "hub-address")
+        failed = self.until(mod.serial, lambda s: s["wanted"]["state"] == "failed")
+        self.assertEqual((failed["wanted"]["detail"], failed["module"]["hubFailed"]), ("reverted", nowhere))
+        sent = len(mod.received)
+        self.hub.devices[mod.serial].command("C:WIFI_STATUS")
+        time.sleep(1)
+        self.assertEqual(len(mod.received), sent)
+
+        # firmware without remote hub addresses: marked, nothing sent
+        self.call("/api/hub-address", {"serials": [old.serial], "address": "127.0.0.1", "port": int(
+            elsewhere.split(":")[1])}, "hub-address")
+        stale = self.until(old.serial, lambda s: s["wanted"] and s["wanted"]["state"] == "failed")
+        self.assertIn("firmware", stale["wanted"]["detail"])
+        self.assertEqual(old.received, [])
+
+        # a hub at the new address: the module goes there and does not come back -> moved
+        saved = hub_wifi.PUSH_WAIT
+        hub_wifi.PUSH_WAIT = 1
+        try:
+            code, body = self.call("/api/hub-address", {"serials": [mod.serial], "address": "127.0.0.1",
+                                                        "port": int(elsewhere.split(":")[1])}, "hub-address")
+            self.assertEqual((code, body[0]["wanted"]["address"]), (200, elsewhere))
+            self.assertTrue(mod.finished.wait(20))
+            dev = self.hub.devices[mod.serial]
+            deadline = time.monotonic() + 20
+            while dev.tls is not None and time.monotonic() < deadline:
+                time.sleep(0.1)
+            time.sleep(1.2)
+            self.hub.wifi.moved(list(self.hub.devices.values()))
+        finally:
+            hub_wifi.PUSH_WAIT = saved
+        moved = self.address(mod.serial)
+        self.assertEqual(moved["wanted"]["state"], "moved")
+        self.assertEqual(mod.hub_addr, elsewhere)
+
+        # forgetting a stored change
+        self.call("/api/hub-address", {"serials": [old.serial], "address": None}, "hub-address")
+        self.assertIsNone(self.address(old.serial)["wanted"])
+        kinds = [e["kind"] for e in self.call(f"/api/events?serial={mod.serial}&kind=")[1]]
+        self.assertTrue({"hub_sent", "hub_reverted", "hub_moved"} <= set(kinds), kinds)
+        old.stop.set()
+        old.finished.wait(30)
+        other.close()
+        sock.close()
 
 
 class LearnTest(ApiHarness):

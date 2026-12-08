@@ -265,8 +265,23 @@
   <tr><td><code>wifi_applied</code></td><td>모듈이 그 목록으로 허브에 다시 붙어 확정</td><td>목록 ID, 지금 쓰는 SSID</td><td><code>c52e3536 jcoms_health</code></td></tr>
   <tr><td><code>wifi_reverted</code></td><td>새 목록으로 120초 안에 허브에 못 붙어 이전 목록으로 복귀</td><td>목록 ID</td><td><code>4565c951</code></td></tr>
   <tr><td><code>wifi_failed</code></td><td>모듈이 거부하거나 응답 없음, 옛 펌웨어</td><td>목록 ID, 사유</td><td><code>e84f5c4a WIFI_NETS_STORE_FAILED</code></td></tr>
+  <tr><td><code>hub_sent</code></td><td>모듈에 새 허브 주소를 보냄</td><td>주소</td><td><code>192.168.0.10:55011</code></td></tr>
+  <tr><td><code>hub_applied</code></td><td>모듈이 새 주소로 이 허브에 다시 붙음(같은 PC의 다른 주소)</td><td>주소</td><td></td></tr>
+  <tr><td><code>hub_moved</code></td><td>모듈이 옮겨 가서 240초 동안 돌아오지 않음(새 허브가 받음)</td><td>주소</td><td></td></tr>
+  <tr><td><code>hub_reverted</code></td><td>새 주소에서 허브에 못 붙어 원래 주소로 돌아옴</td><td>주소</td><td></td></tr>
+  <tr><td><code>hub_failed</code></td><td>모듈 거부·응답 없음·옛 펌웨어</td><td>주소, 사유</td><td></td></tr>
 </table>
 <p>첫 DB 구조에서 쓰던 <code>assigned</code> 사건은 이전 기록에만 남아 있습니다.</p>
+
+<h3>4.11 module_hub — 모듈별 허브 주소 변경</h3>
+<table>
+  <tr><th>컬럼</th><th>형식</th><th>설명</th></tr>
+  <tr><td><code>serial</code></td><td>TEXT, 기본키</td><td>모듈 시리얼</td></tr>
+  <tr><td><code>address</code></td><td>TEXT, 필수</td><td>보낼 허브 주소 <code>a.b.c.d:port</code></td></tr>
+  <tr><td><code>state</code></td><td>TEXT, 필수</td><td><code>pending</code> → <code>applying</code> → <code>moved</code>(옮겨 감) | <code>applied</code>(새 주소로 이 허브에 다시 붙음) | <code>failed</code></td></tr>
+  <tr><td><code>detail</code></td><td>TEXT</td><td><code>failed</code> 사유: <code>reverted</code>, <code>no answer</code>, <code>firmware has no hub address support</code>, 모듈 응답(<code>HUB_ADDR_SAME</code> 등)</td></tr>
+  <tr><td><code>updated_at</code> / <code>applied_at</code></td><td>TEXT</td><td>저장 시각 / 이동·적용 시각</td></tr>
+</table>
 
 <h3>4.10 module_wifi — 모듈별 Wi‑Fi 목록</h3>
 <table>
@@ -319,6 +334,8 @@
   <tr><td><code>POST /api/firmware</code></td><td>펌웨어 <code>.bin</code> 원본(<code>application/octet-stream</code>, <code>X-File-Name</code>)을 허브 PC의 DB 폴더 <code>firmware\</code>에 저장하고 <code>{"path","sha256","size"}</code>를 돌려줌. 다른 PC의 대시보드가 자기 PC의 파일로 업데이트할 때 씀</td></tr>
   <tr><td><code>GET /api/wifi?serial=</code></td><td>모듈 Wi‑Fi: 저장된 목록(암호 제외)과 모듈이 마지막으로 보고한 상태(지금 SSID, 목록에서 몇 번째, 신호 dBm, IP, 목록 ID, NVS 사용량). <code>serial</code> 없으면 모든 모듈 (6.3)</td></tr>
   <tr><td><code>POST /api/wifi</code></td><td><code>{"serials":[...],"networks":[{"ssid","password"}]}</code>: 1~3개 Wi‑Fi를 시도 순서대로 저장. <code>password</code>를 빼면 기존 암호 유지(허브에 저장된 같은 SSID 암호, 없으면 모듈이 가진 암호), <code>""</code>는 암호 없는 망, 그 밖에는 8~63자 또는 16진수 64자리 (6.3)</td></tr>
+  <tr><td><code>GET /api/hub-address?serial=</code></td><td>모듈이 접속할 허브 주소: 저장된 변경과 모듈이 보고한 지금 주소·결과. <code>serial</code> 없으면 모든 모듈 (6.4)</td></tr>
+  <tr><td><code>POST /api/hub-address</code></td><td><code>{"serials":[...],"address":"192.168.0.10","port":55011,"force":false}</code>: 모듈을 다른 허브로 옮김. 그 주소에서 아무것도 응답하지 않으면 거부(<code>force</code>로 무시). <code>"address": null</code>은 저장된 변경 취소 (6.4)</td></tr>
   <tr><td><code>POST /api/wifi/scan</code></td><td><code>{"serial"}</code>: 모듈이 자기 자리에서 보이는 Wi‑Fi를 검색해 <code>[{"ssid","rssi","channel","secured"}]</code>를 신호 센 순서로 돌려줌(같은 이름은 가장 센 것 하나, 최대 16개, 약 5초). 옛 펌웨어·연결 안 됨·업데이트/학습/Wi‑Fi 변경 중이면 거부 (6.3)</td></tr>
   <tr><td><code>POST /api/learn</code> / <code>GET /api/learn?serial=</code></td><td><code>{"serial","geometry":{"height","left","right","front","back","margin","bed_height"}}</code>(미터): 빈방 학습 시작 / 마지막 학습 결과와 지금 프로필의 침대 배치 조회 (6.2)</td></tr>
 </table>
@@ -383,7 +400,17 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>신호 세기</td><td>허브가 30초마다 모듈에 묻습니다(<code>C:WIFI_STATUS</code>). 대시보드는 −60 dBm 이상 강함, −70 보통, −80 약함, 그 아래 매우 약함으로 표시합니다.</td></tr>
   <tr><td>저장 공간</td><td>모듈 설정 영역(NVS 20 KB)에 제조사 펌웨어가 남긴 설정(<code>eeprom</code>, <code>bedfall</code>)이 크게 남아 있을 수 있습니다. 목록을 저장할 자리가 없으면 Wi‑Fi 드라이버가 예전에 저장한 접속 정보 사본(<code>nvs.net80211</code>, 이 펌웨어는 쓰지 않음)만 지우고 다시 시도합니다. 제조사 설정은 건드리지 않습니다.</td></tr>
   <tr><td>주변 Wi‑Fi 검색</td><td>Wi‑Fi 설정 창의 <b>주변 Wi‑Fi 검색</b>(<code>C:WIFI_SCAN</code>). 모듈이 설치된 자리에서 보이는 Wi‑Fi와 신호를 보여 주고, 누르면 목록 칸에 채웁니다. 검색하는 몇 초 동안 모듈 무선이 다른 채널을 돌아 데이터가 잠깐 멈추므로 허브는 그동안 연결을 끊지 않고 기다립니다. 측정은 이어집니다. 한글 SSID는 UTF‑8, 아니면 EUC‑KR로 읽습니다.</td></tr>
-  <tr><td>허브 주소</td><td>허브 IP·포트·키는 아직 USB로만 바꿉니다.</td></tr>
+  <tr><td>허브 주소</td><td>원격으로 바꿉니다(6.4). 암호화 키는 아직 USB로만 바꿉니다.</td></tr>
+</table>
+
+<h3>6.4 모듈이 접속할 허브 주소 변경</h3>
+<p>대시보드 전체 설정의 모듈 허브 주소 화면(또는 <code>POST /api/hub-address</code>)에서 모듈을 다른 허브로 옮깁니다(펌웨어 <code>C:HUB_ADDR</code>). 허브 PC를 바꾸거나 IP가 바뀌기 <b>전에</b> 씁니다. 모듈이 옛 허브에 닿지 못하게 된 뒤에는 원격으로 바꿀 수 없습니다.</p>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>절차</td><td>새 허브를 먼저 켜고 방화벽(TCP 55011)을 엶 → 옛 허브에서 주소 저장 → 허브가 그 주소에 TCP 접속이 되는지 확인(안 되면 거부) → 모듈이 새 주소로 재시작해 시험 → 120초 안에 새 허브가 명령을 보내면 확정, 아니면 원래 주소로 스스로 재시작</td></tr>
+  <tr><td>옛 허브의 표시</td><td>옮겨 간 모듈은 240초 뒤 <code>moved</code>(이동함). 돌아오면 <code>failed</code>/<code>reverted</code>. 새 허브의 대시보드에서 그 모듈을 확인합니다.</td></tr>
+  <tr><td>동시 작업</td><td>주소 변경 중에는 그 모듈의 업데이트·학습·Wi‑Fi 변경을 거부합니다. 시험 중 전원이 꺼져도 다음 부팅은 원래 주소입니다.</td></tr>
+  <tr><td>실기</td><td>HRS-2026-0001: 허브 없는 주소 → 124초 뒤 복귀. 같은 PC의 두 번째 허브(55012)로 이동 → 확정, 거기서 다시 원래 허브로. 2026‑12‑08 17:04 운영 허브를 원격 PC 192.168.0.10으로 옮길 때 이 기능으로 이동(약 2초 만에 확정).</td></tr>
 </table>
 
 <!-- ===================================================== -->
@@ -460,6 +487,8 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>Wi‑Fi 목록 (가짜 모듈)</td><td>예비 Wi‑Fi로 넘어감, 복귀 후 재시도 안 함, 모르는 암호 거부, 암호 재사용, 옛 펌웨어, 입력 검사 (<code>WifiTest</code>)</td><td class="ok">통과 (허브 테스트 13개)</td></tr>
   <tr><td>Wi‑Fi 목록 (COM3 실기)</td><td>[없는 Wi‑Fi, jcoms_health] 저장 / [없는 Wi‑Fi]만 저장</td><td class="ok">25초 만에 2번째 Wi‑Fi로 확정 / 145초 뒤 이전 목록으로 복귀, 재전송 없음</td></tr>
   <tr><td>주변 Wi‑Fi 검색 (COM3 실기)</td><td>허브 API로 4회 연속, 원격 PC 대시보드에서 1회</td><td class="ok">4.5~4.8초, 16개, 연결 끊김 없음</td></tr>
+  <tr><td>허브 주소 변경 (가짜 모듈)</td><td>응답 없는 주소 거부·강제 시 복귀·옮겨 감(moved)·옛 펌웨어·취소 (<code>HubAddressTest</code>)</td><td class="ok">통과 (허브 테스트 14개)</td></tr>
+  <tr><td>허브 주소 변경 (COM3 실기)</td><td>허브 없는 주소 / 두 번째 허브 / 원격 PC 허브</td><td class="ok">124초 뒤 복귀 / 이동 후 되돌림 / 운영 허브 이전 완료</td></tr>
   <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">60개 통과, 실기값 표시·경보·학습 확인</td></tr>
   <tr><td>심박 정확도 (Garmin 대비)</td><td>1,015초 비교</td><td class="tbd">평균 92.3%, HRS가 약 5.9 BPM 낮음, r = 0.009</td></tr>
 </table>
@@ -480,7 +509,8 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>환자 엑셀</td><td>대시보드에는 <code>records/patient info.xlsx</code>가 필요합니다. Python(openpyxl)으로 만든 파일은 대시보드의 엑셀 라이브러리가 읽지 못했습니다. Excel로 만든 실제 파일이 열리는지는 아직 확인하지 않았습니다.</td></tr>
   <tr><td>침대 목록 관리 화면</td><td>침대 등록·사용 중지는 API(<code>/api/beds</code>)로만 할 수 있습니다. 대시보드는 환자 엑셀의 병실 구성을 그대로 씁니다.</td></tr>
   <tr><td>모듈 전원</td><td>PC USB 포트 전원만으로는 Wi‑Fi 송신 때 전압이 떨어져 모듈이 재시작했습니다(brownout). 5 V 2 A 이상 어댑터를 써야 합니다.</td></tr>
-  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#6, jcoms_health_dash #1~#6을 기본 브랜치에 합쳤습니다.</td></tr>
+  <tr><td>운영 허브 위치</td><td>2026‑12‑08부터 원격 PC 192.168.0.10의 <code>C:\JCOMS\MedicalRadarHub\</code>(Python·라이브러리 포함 독립 패키지, 로그인 시 자동 실행). 개발 PC(192.168.0.4)는 API만 허용됩니다.</td></tr>
+  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#7, jcoms_health_dash #1~#7을 기본 브랜치에 합쳤습니다.</td></tr>
 </table>
 
 <footer>MedicalRadar 기능정의서 · 2026‑12‑08 · 저장소: github.com/mskim-boop/MedicalRadar, github.com/mskim-boop/jcoms_health_dash</footer>

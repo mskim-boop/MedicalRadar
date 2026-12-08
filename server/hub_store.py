@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, serial TEXT NOT NULL, ts TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_serial_ts ON events (serial, ts);
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS module_hub (
+    serial TEXT PRIMARY KEY, address TEXT NOT NULL, state TEXT NOT NULL, detail TEXT,
+    updated_at TEXT NOT NULL, applied_at TEXT);
 CREATE TABLE IF NOT EXISTS module_wifi (
     serial TEXT PRIMARY KEY, nets_id TEXT NOT NULL, networks TEXT NOT NULL,
     state TEXT NOT NULL, detail TEXT, updated_at TEXT NOT NULL, applied_at TEXT);
@@ -209,6 +212,28 @@ class Store:
         self._write("UPDATE module_wifi SET state=?, detail=?, applied_at=CASE WHEN ?='applied' THEN ? "
                     "ELSE applied_at END WHERE serial=? AND nets_id=?",
                     (state, detail, state, stamp(), serial, nets_id))
+
+    # ---- hub address per module (hub_wifi.py) ----
+    def hub_get(self, serial):
+        rows = self._read("SELECT * FROM module_hub WHERE serial=?", (serial,))
+        if not rows:
+            return None
+        r = rows[0]
+        return {"serial": r["serial"], "address": r["address"], "state": r["state"], "detail": r["detail"],
+                "updatedAt": r["updated_at"], "appliedAt": r["applied_at"]}
+
+    def hub_set(self, serial, address):
+        """Wanted hub address "a.b.c.d:port" -> pending; None forgets it."""
+        if address is None:
+            self._write("DELETE FROM module_hub WHERE serial=?", (serial,))
+        else:
+            self._write("INSERT OR REPLACE INTO module_hub VALUES (?,?,?,?,?,?)",
+                        (serial, address, "pending", None, stamp(), None))
+
+    def hub_mark(self, serial, address, state, detail):
+        self._write("UPDATE module_hub SET state=?, detail=?, applied_at=CASE WHEN ? IN ('applied','moved') "
+                    "THEN ? ELSE applied_at END WHERE serial=? AND address=?",
+                    (state, detail, state, stamp(), serial, address))
 
     def device_seen(self, serial, mac, ip, profile_path, profile_sha, profile_data=None):
         """A module connected; keep the HRP2 it uses and give it to its installation if that has none."""

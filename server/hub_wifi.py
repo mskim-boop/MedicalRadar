@@ -1,4 +1,4 @@
-"""Wi-Fi networks of each module, kept in the hub database and brought to the module.
+"""Wi-Fi networks and hub address of each module, kept in the hub database and brought to the module.
 
 The database holds the wanted list per serial (1-3 networks, in the order the module tries them). When a
 module reports a different list (C:WIFI_STATUS nets_id), the hub sends the wanted one (C:WIFI_NETS); the
@@ -6,12 +6,19 @@ module reboots with it on trial and keeps it only if it reaches the hub again wi
 goes back to its previous list and reports that id as failed. A failed list is not sent again until it
 is edited. Modules that are offline get the list when they next connect.
 
+The hub address (C:HUB_ADDR) works the same way: the module reboots with the new address on trial and
+keeps it once a hub there talks to it within 120 s, else it comes back here and reports the address as
+failed. A module that moved does not come back, so a change it was sent and that is not answered
+within PUSH_WAIT becomes "moved": check the new hub. Before storing an address the API makes sure
+something answers there (a hub must already run at the new address).
+
 A password left out keeps the one already known: the one stored here for that SSID, else the one the
 module has ("*"), so a network provisioned over USB can stay in the list without typing its password.
 """
 import base64
 import re
 import secrets
+import socket
 import threading
 import time
 
@@ -49,6 +56,27 @@ def merge_passwords(networks, stored):
     known = {n["ssid"]: n["password"] for n in (stored or []) if n.get("password") is not None}
     return [{"ssid": n["ssid"], "password": n["password"] if n["password"] is not None else known.get(n["ssid"])}
             for n in networks]
+
+
+def check_hub_address(address, port):
+    """Validate "a.b.c.d" and a port -> "a.b.c.d:port"."""
+    parts = address.split(".") if isinstance(address, str) else []
+    if len(parts) != 4 or not all(p.isdigit() and 0 <= int(p) <= 255 for p in parts) \
+            or not 1 <= int(parts[0]) <= 223:
+        raise ValueError("address: an IPv4 address of the hub PC, like 192.168.0.4")
+    if not isinstance(port, int) or isinstance(port, bool) or not 1 <= port <= 65535:
+        raise ValueError("port: 1 to 65535")
+    return f"{'.'.join(str(int(p)) for p in parts)}:{port}"
+
+
+def probe(target, timeout=2.0):
+    """True if something accepts a TCP connection at "a.b.c.d:port"."""
+    host, _, port = target.rpartition(":")
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
 
 
 def new_id():
@@ -132,6 +160,9 @@ def module_view(dev, now=None):
             "listId": None if w.get("nets_id") in (None, "-") else w["nets_id"],
             "listState": w.get("nets_state"),
             "failedId": None if w.get("nets_failed") in (None, "-") else w["nets_failed"],
+            "hub": None if w.get("hub") in (None, "-") else w["hub"],
+            "hubState": w.get("hub_state"),
+            "hubFailed": None if w.get("hub_failed") in (None, "-") else w["hub_failed"],
             "storage": None if "nvs_total" not in w else {
                 "used": number(w.get("nvs_used")), "free": number(w.get("nvs_free")),
                 "total": number(w.get("nvs_total")), "namespaces": w.get("nvs_ns")},
@@ -151,6 +182,7 @@ class WifiSync:
         fields["_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
         dev.wifi = fields
         self.check(dev)
+        self.check_hub(dev)
         return True
 
     def scan(self, dev, timeout=20):
@@ -204,6 +236,70 @@ class WifiSync:
             self.hub.store.wifi_mark(dev.serial, nets_id, "failed", reason)
             self.hub.event(dev, "wifi_failed", f"{nets_id} {reason}")
 
+    def on_hub_reply(self, dev, payload):
+        """The module's answer to C:HUB_ADDR (only refusals: success reboots it)."""
+        lines = payload.decode("ascii", errors="replace").split("\n")
+        if len(lines) > 2 and lines[2].startswith("Error") and dev.hub_push:
+            target, _ = dev.hub_push
+            dev.hub_push = None
+            reason = lines[1].strip()
+            self.hub.store.hub_mark(dev.serial, target, "failed", reason)
+            self.hub.event(dev, "hub_failed", f"{target} {reason}")
+
+    def check_hub(self, dev):
+        store = self.hub.store
+        if store is None or not dev.wifi:
+            return
+        wanted = store.hub_get(dev.serial)
+        if wanted is None:
+            return
+        target, now, w = wanted["address"], time.monotonic(), dev.wifi
+        if w.get("hub") == target and w.get("hub_state") != "trial":
+            dev.hub_push = None
+            if wanted["state"] != "applied":
+                store.hub_mark(dev.serial, target, "applied", None)
+                self.hub.event(dev, "hub_applied", target)
+            return
+        if w.get("hub_failed") == target:
+            dev.hub_push = None
+            if wanted["state"] != "failed":
+                store.hub_mark(dev.serial, target, "failed", "reverted")
+                self.hub.event(dev, "hub_reverted", target)
+            return
+        if wanted["state"] in ("failed", "applied", "moved"):
+            return
+        if "hub" not in w:                # firmware before remote hub addresses
+            store.hub_mark(dev.serial, target, "failed", "firmware has no hub address support")
+            self.hub.event(dev, "hub_failed", f"{target} firmware")
+            return
+        if dev.hub_push:
+            sent, at = dev.hub_push
+            if sent == target and now - at < PUSH_WAIT:
+                return
+            if sent == target:            # back here, not moved and not reverted
+                dev.hub_push = None
+                store.hub_mark(dev.serial, target, "failed", "no answer")
+                self.hub.event(dev, "hub_failed", f"{target} no answer")
+                return
+        if dev.ota is not None or dev.learn is not None or dev.fields.get("ota") == "trial" or dev.wifi_push \
+                or w.get("nets_state") == "trial" or w.get("hub_state") == "trial" or dev.tls is None:
+            return                        # try again at the next status
+        host, _, port = target.rpartition(":")
+        if dev.command(f"C:HUB_ADDR {host} {port}"):
+            dev.hub_push = (target, now)
+            store.hub_mark(dev.serial, target, "applying", None)
+            self.hub.event(dev, "hub_sent", target)
+
+    def moved(self, devices):
+        """A module sent to another hub that has not come back here within PUSH_WAIT has moved."""
+        store, now = self.hub.store, time.monotonic()
+        for dev in devices:
+            push = dev.hub_push
+            if push and dev.tls is None and now - push[1] > PUSH_WAIT:
+                dev.hub_push = None
+                store.hub_mark(dev.serial, push[0], "moved", "not back here: check the new hub")
+                self.hub.event(dev, "hub_moved", push[0])
+
     def check(self, dev):
         store = self.hub.store
         if store is None or not dev.wifi:
@@ -239,8 +335,8 @@ class WifiSync:
                 store.wifi_mark(dev.serial, nets_id, "failed", "no answer")
                 self.hub.event(dev, "wifi_failed", f"{nets_id} no answer")
                 return
-        if dev.ota is not None or dev.learn is not None or dev.fields.get("ota") == "trial" \
-                or dev.wifi.get("nets_state") == "trial" or dev.tls is None:
+        if dev.ota is not None or dev.learn is not None or dev.fields.get("ota") == "trial" or dev.hub_push \
+                or dev.wifi.get("nets_state") == "trial" or dev.wifi.get("hub_state") == "trial" or dev.tls is None:
             return                        # try again at the next status
         networks = [{"ssid": n["ssid"], "password": n["password"]} for n in wanted["networks"]]
         if dev.command(command(nets_id, networks)):
@@ -252,6 +348,8 @@ class WifiSync:
         """Ask connected modules for their Wi-Fi state every STATUS_EVERY seconds."""
         if wall.second % STATUS_EVERY:
             return
+        if self.hub.store is not None:
+            self.moved(devices)
         for dev in devices:
             if dev.tls is not None and dev.ota is None:
                 dev.command("C:WIFI_STATUS")

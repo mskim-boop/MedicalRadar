@@ -32,6 +32,11 @@ GET  /api/wifi?serial=                 Wi-Fi networks of a module: the wanted li
 POST /api/wifi       {"serials": [...], "networks": [{"ssid": "...", "password": "..."}]}   1-3 networks in
                       the order the module tries them; a password left out keeps the known one, "" is an open
                       network. The hub brings each module to this list (hub_wifi.py), now or when it connects.
+GET  /api/hub-address?serial=          hub address a module should use and the one it reports; without serial:
+                                       every module
+POST /api/hub-address {"serials": [...], "address": "192.168.0.20", "port": 55011, "force": false}
+                      move modules to another hub address (hub_wifi.py). Something must already answer at
+                      that address unless force; "address": null forgets a stored change.
 POST /api/wifi/scan  {"serial": "..."}   networks the module sees: [{ssid, rssi, channel, secured}] strongest first
 
 POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>", with a
@@ -52,7 +57,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from hub_learn import GEOMETRY, geometry_of
-from hub_wifi import check_networks, merge_passwords, module_view, new_id, public
+from hub_wifi import check_hub_address, check_networks, merge_passwords, module_view, new_id, probe, public
 from hub_ota import SLOT_BYTES, check_image
 from hub_store import FIELDS, MOUNTS, hrp2_sha
 
@@ -137,6 +142,15 @@ class Api:
                         "firmware": {k: dev.fields.get(k) for k in ("part", "ota", "build", "proto")} if dev else None,
                         "wifi": module_view(dev, now)})
         return out
+
+    def hub_address(self, serial):
+        wanted = self.store.hub_get(serial)
+        with self.hub.lock:
+            dev = self.hub.devices.get(serial)
+        view = module_view(dev, time.monotonic())
+        return {"serial": serial, "wanted": wanted and {k: wanted[k] for k in
+                                                         ("address", "state", "detail", "updatedAt", "appliedAt")},
+                "module": view and {k: view[k] for k in ("online", "hub", "hubState", "hubFailed", "at")}}
 
     def wifi(self, serial):
         wanted = self.store.wifi_get(serial)
@@ -237,6 +251,13 @@ class Api:
             start, end, limit = self.span(query)
             kind = (query.get("kind") or [None])[0]
             return self.store.events(self.serial_for(query) or None, start, end, kind, min(limit, 10000))
+        if path == "/api/hub-address":
+            serial = (query.get("serial") or [None])[0]
+            if serial is not None:
+                if serial not in {d["serial"] for d in self.store.devices()}:
+                    raise LookupError("unknown module")
+                return self.hub_address(serial)
+            return [self.hub_address(d["serial"]) for d in self.store.devices()]
         if path == "/api/wifi":
             serial = (query.get("serial") or [None])[0]
             if serial is not None:
@@ -282,6 +303,28 @@ class Api:
             return {"ok": True, "id": bed_id}
         if path == "/api/ota/all":
             return self.hub.start_rollout(str(body.get("path", "")))
+        if path == "/api/hub-address":
+            serials = body.get("serials", [body.get("serial")] if body.get("serial") else None)
+            if not isinstance(serials, list) or not serials or not all(isinstance(s, str) for s in serials):
+                raise ValueError("serials: a list of module serials")
+            known = {d["serial"] for d in self.store.devices()}
+            unknown = [s for s in serials if s not in known]
+            if unknown:
+                raise LookupError(f"unknown modules: {', '.join(unknown)}")
+            target = None
+            if body.get("address") is not None:
+                target = check_hub_address(body.get("address"), body.get("port"))
+                if not body.get("force") and not probe(target):
+                    raise ValueError(f"nothing answers at {target}: start the hub there first")
+            out = []
+            for serial in dict.fromkeys(serials):
+                self.store.hub_set(serial, target)
+                with self.hub.lock:
+                    dev = self.hub.devices.get(serial)
+                if dev is not None and dev.tls is not None and target is not None:
+                    dev.command("C:WIFI_STATUS")     # the answer starts the change
+                out.append(self.hub_address(serial))
+            return out
         if path == "/api/wifi/scan":
             serial = str(body.get("serial", ""))
             with self.hub.lock:
