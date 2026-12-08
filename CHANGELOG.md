@@ -6,6 +6,7 @@
 
 | 날짜 | 버전 | 변경 |
 |---|---|---|
+| 2026-12-08 | `medicalradar-com3-wifi-ota-1` | COM3 무선 펌웨어 업데이트(A/B). 허브가 기존 TLS-PSK 세션으로 1 KiB씩 보내고(`server/hub_ota.py`, `POST /api/ota`), 모듈은 쉬는 슬롯에 쓰고 SHA-256과 이미지를 확인한 뒤 시험 부팅한다. 새 이미지는 허브 재접속·명령 수신·레이더 50프레임 전송 후에만 확정하고, 120초 안에 못 하면 이전 슬롯으로 스스로 돌아간다. `HRS_OTA_V1` 표식 없는 이미지는 허브가 거부한다. USB 처리 앱은 모듈에 남기지 않는다(`C:BOOT_USB_MODE`는 케이블 설치 안내). 허브 TLS 읽기/쓰기 직렬화, API 403 응답 전 본문 읽기 수정. 실측: 907 KB 52초 전송·확정, 확정 안 하는 시험 이미지는 120초 뒤 app0으로 자동 복귀. |
 | 2026-12-07 | `medicalradar-com3-wifi-1` | COM3 무선 모드 추가. app1(0x1f0000) 브리지가 TI 프레임을 TLS-PSK(`hrs-com3-v1`, 192.168.0.4:55011)로 보내고, PC `server/wifi_gateway.py`가 같은 C++ 엔진(`firmware/gui_parity/live.cpp`)으로 계산해 USB와 같은 R8BR(wire 7)을 `socket://127.0.0.1:55012`로 제공한다. `C:BOOT_WIFI_MODE`/`C:BOOT_USB_MODE`, 낙상 상태 NVS 미러. 엔진은 Bandicam 3구간 1,589프레임에서 replay와 차이 0, 실측 60초 600프레임 누락 0. Garmin BLE 심박 정확도 비교·저장 GUI(`server/hr_compare.py`). |
 | 2026-12-07 | `medicalradar-com3-refactor-11` | 모듈 시리얼(NVS, `SET_SERIAL`)과 시각 동기(`SET_TIME`), 1초 요약 줄 SUM1(날짜,시간,시리얼,재실,심박,호흡,낙상의심/정상)과 일별 CSV, 대시보드 시리얼 기록을 추가했다. wire v7. 알고리즘 변경 없음. COM3 130초 실측 누락 0. [CHG-0015](reports/CHG-0015.md) |
 | 2026-12-07 | `medicalradar-com3-refactor-10` | COM3 설치값 편집과 GUI 방식 빈방 학습, 원시 캡처 보관, HRP2 백업·적용·복원 패널을 추가했다. 기존 HRP2 바이트 일치, HIL 4,658프레임 일치, 실제 빈방 180프레임 무누락 및 적용·복원을 확인했다. [CHG-0013](reports/CHG-0013.md) |

@@ -7,8 +7,18 @@
 // the verified C++ engine. Commands arrive over USB or the TLS session.
 //
 // Provisioning follows wifiCode/README.md: WIFI_CONFIG:<base64 169-byte Config>
-// over USB (SSID, password, PC IPv4, port, 64-hex PSK). C:BOOT_USB_MODE returns
-// to the on-device processing app in app0.
+// over USB (SSID, password, PC IPv4, port, 64-hex PSK).
+//
+// Wireless update (A/B): both app slots hold this bridge. Over the TLS session
+// the hub sends C:OTA_BEGIN <size> <sha256>, C:OTA_DATA <offset> <base64> (one
+// 1 KiB chunk at a time, each acknowledged) and C:OTA_END; the image goes to
+// the idle slot and the module reboots into it on trial. The trial image is
+// kept only after it reconnects to the hub, receives a hub command and
+// forwards 50 radar frames; otherwise (crash, no Wi-Fi, no hub within 120 s)
+// the previous slot boots again. The bootloader rollback is used when the
+// installed bootloader supports it, and the boot partition is pointed back at
+// the previous slot first when it does not. The USB processing app is not kept
+// on the module: flash it with a cable when USB mode is needed.
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
@@ -19,6 +29,7 @@
 #include <esp_wifi.h>
 #include <freertos/stream_buffer.h>
 #include <mbedtls/base64.h>
+#include <mbedtls/sha256.h>
 #include <nvs.h>
 #include <atomic>
 #include "../src/sensor_profile.h"
@@ -28,6 +39,16 @@ constexpr uart_port_t cliPort = UART_NUM_1, dataPort = UART_NUM_2;
 constexpr char kNamespace[] = "hrs-wifi", kConfigKey[] = "config-v1", kIdentity[] = "hrs-com3-v1";
 constexpr size_t kMaxPacket = 16 * 1024, kSlotBytes = 11 + kMaxPacket + 4, kSlots = 4;
 constexpr uint8_t kMagic[8] = {2, 1, 4, 3, 6, 5, 8, 7};
+// The hub only sends images that contain this marker, so an update can never
+// install firmware that cannot confirm itself or take the next update.
+constexpr char kOtaMarker[] = "HRS_OTA_V1";
+constexpr uint32_t kTrialMs = 120000, kConfirmFrames = 50;
+#ifdef HRS_OTA_TEST_NO_CONFIRM
+constexpr bool kConfirm = false;  // rollback test image only: never keeps itself
+#else
+constexpr bool kConfirm = true;
+#endif
+constexpr size_t kOtaChunk = 1024, kNetLine = 1600;
 
 struct Config {
     char ssid[33];
@@ -58,6 +79,19 @@ size_t packetSize = 0;
 char command[300];
 size_t commandSize = 0;
 char serialNo[16] = "";
+
+// Wireless update: receiving side (loop task only).
+esp_ota_handle_t otaHandle = 0;
+const esp_partition_t *otaPart = nullptr;
+bool otaActive = false;
+uint32_t otaSize = 0, otaWritten = 0, otaSession = 0;
+uint8_t otaDigest[32], otaChunk[kOtaChunk];
+mbedtls_sha256_context otaSha;
+// Trial of a freshly installed image.
+enum class OtaState : uint8_t { None, Trial, Ok, RolledBack };
+OtaState otaState = OtaState::None;
+bool trialBySoftware = false, netCommandSeen = false;
+const char *otaNames[] = {"none", "trial", "ok", "rolled_back"};
 
 uint32_t crc32(const uint8_t *data, size_t n) {
     uint32_t crc = 0xffffffffu;
@@ -161,6 +195,150 @@ bool validSerial(const char *s) {
     return true;
 }
 
+int slotIndex(const esp_partition_t *p) { return p ? int(p->subtype) - int(ESP_PARTITION_SUBTYPE_APP_OTA_MIN) : -1; }
+int loadOtaTarget() {
+    nvs_handle_t h;
+    uint8_t v = 0xff;
+    if (nvs_open("hrs_ota", NVS_READONLY, &h) == ESP_OK) {
+        if (nvs_get_u8(h, "target", &v) != ESP_OK) v = 0xff;
+        nvs_close(h);
+    }
+    return v == 0xff ? -1 : int(v);
+}
+void clearOtaTarget() {
+    nvs_handle_t h;
+    if (nvs_open("hrs_ota", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_erase_key(h, "target");
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+// Runs first in setup(): decide whether this boot is the trial of a new image.
+void otaBoot() {
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+    esp_ota_get_state_partition(running, &state);
+    const int target = loadOtaTarget();
+    if (target >= 0 && target == slotIndex(running)) {
+        otaState = OtaState::Trial;
+        trialBySoftware = state != ESP_OTA_IMG_PENDING_VERIFY;
+        // Without bootloader rollback, any reset from here on returns to the previous image.
+        if (trialBySoftware) esp_ota_set_boot_partition(esp_ota_get_next_update_partition(nullptr));
+        return;
+    }
+    if (target >= 0) {
+        otaState = OtaState::RolledBack;
+        clearOtaTarget();
+    }
+    if (state == ESP_OTA_IMG_PENDING_VERIFY) esp_ota_mark_app_valid_cancel_rollback();
+}
+void otaTrialStep() {
+    if (otaState != OtaState::Trial) return;
+    if (kConfirm && (session.load() & 1u) && netCommandSeen && sentFrames.load() >= kConfirmFrames) {
+        const esp_err_t r = trialBySoftware ? esp_ota_set_boot_partition(esp_ota_get_running_partition())
+                                            : esp_ota_mark_app_valid_cancel_rollback();
+        if (r == ESP_OK) {
+            clearOtaTarget();
+            otaState = OtaState::Ok;
+            char msg[48];
+            snprintf(msg, sizeof(msg), "OTA_CONFIRMED part=app%d", slotIndex(esp_ota_get_running_partition()));
+            note(msg);
+        }
+    } else if (millis() > kTrialMs) {
+        if (!trialBySoftware) esp_ota_mark_app_invalid_rollback_and_reboot();
+        esp_restart();  // the boot partition already points at the previous image
+    }
+}
+
+void otaStop() {
+    if (otaActive) esp_ota_abort(otaHandle);
+    if (otaActive) mbedtls_sha256_free(&otaSha);
+    otaActive = false;
+    otaHandle = 0;
+}
+bool hexDigest(const char *s, uint8_t *out) {
+    for (int i = 0; i < 32; ++i) {
+        unsigned v;
+        if (!isxdigit(uint8_t(s[2 * i])) || !isxdigit(uint8_t(s[2 * i + 1])) || sscanf(s + 2 * i, "%2x", &v) != 1)
+            return false;
+        out[i] = uint8_t(v);
+    }
+    return s[64] == 0;
+}
+void otaCommand(const char *s) {
+    char line[64];
+    if (!strncmp(s, "C:OTA_BEGIN ", 12)) {
+        otaStop();
+        const esp_partition_t *next = esp_ota_get_next_update_partition(nullptr);
+        char *end = nullptr;
+        const unsigned long size = strtoul(s + 12, &end, 10);
+        if (otaState == OtaState::Trial) return reply("OTA_BEGIN", "OTA_TRIAL_PENDING", false);
+        if (!next || !end || *end != ' ' || !size || size > next->size || !hexDigest(end + 1, otaDigest))
+            return reply("OTA_BEGIN", "OTA_BAD_REQUEST", false);
+        if (esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &otaHandle) != ESP_OK)
+            return reply("OTA_BEGIN", "OTA_BEGIN_FAILED", false);
+        mbedtls_sha256_init(&otaSha);
+        mbedtls_sha256_starts(&otaSha, 0);
+        otaActive = true;
+        otaPart = next;
+        otaSize = size;
+        otaWritten = 0;
+        otaSession = session.load();
+        snprintf(line, sizeof(line), "OTA_READY part=app%d", slotIndex(next));
+        reply("OTA_BEGIN", line, true);
+    } else if (!strncmp(s, "C:OTA_DATA ", 11)) {
+        char *end = nullptr;
+        const unsigned long offset = strtoul(s + 11, &end, 10);
+        size_t n = 0;
+        if (!otaActive) return reply("OTA_DATA", "OTA_NOT_STARTED", false);
+        if (!end || *end != ' ' || offset != otaWritten) {
+            snprintf(line, sizeof(line), "OTA_OFFSET expected=%lu", (unsigned long)otaWritten);
+            return reply("OTA_DATA", line, false);
+        }
+        if (mbedtls_base64_decode(otaChunk, sizeof(otaChunk), &n, reinterpret_cast<const uint8_t *>(end + 1),
+                                  strlen(end + 1)) || !n || otaWritten + n > otaSize) {
+            otaStop();
+            return reply("OTA_DATA", "OTA_BAD_CHUNK", false);
+        }
+        if (esp_ota_write(otaHandle, otaChunk, n) != ESP_OK) {
+            otaStop();
+            return reply("OTA_DATA", "OTA_WRITE_FAILED", false);
+        }
+        mbedtls_sha256_update(&otaSha, otaChunk, n);
+        otaWritten += n;
+        snprintf(line, sizeof(line), "OTA_OK %lu", (unsigned long)otaWritten);
+        reply("OTA_DATA", line, true);
+    } else if (!strcmp(s, "C:OTA_END")) {
+        uint8_t digest[32];
+        if (!otaActive || otaWritten != otaSize) {
+            otaStop();
+            return reply("OTA_END", "OTA_INCOMPLETE", false);
+        }
+        mbedtls_sha256_finish(&otaSha, digest);
+        mbedtls_sha256_free(&otaSha);
+        otaActive = false;
+        if (memcmp(digest, otaDigest, sizeof(digest))) {
+            esp_ota_abort(otaHandle);
+            return reply("OTA_END", "OTA_SHA_MISMATCH", false);
+        }
+        if (esp_ota_end(otaHandle) != ESP_OK) return reply("OTA_END", "OTA_IMAGE_INVALID", false);
+        if (!storeNvs("hrs_ota", "target", nullptr, slotIndex(otaPart))) return reply("OTA_END", "STORE_FAILED", false);
+        if (esp_ota_set_boot_partition(otaPart) != ESP_OK) {
+            clearOtaTarget();
+            return reply("OTA_END", "BOOT_SWITCH_FAILED", false);
+        }
+        snprintf(line, sizeof(line), "OTA_REBOOT part=app%d", slotIndex(otaPart));
+        reply("OTA_END", line, true);
+        const uint32_t start = millis();
+        while (uxQueueMessagesWaiting(sendSlots) && millis() - start < 2000) delay(10);
+        delay(300);
+        esp_restart();
+    } else if (!strcmp(s, "C:OTA_ABORT")) {
+        otaStop();
+        reply("OTA_ABORT", "OTA_ABORTED", true);
+    }
+}
+
 void sender(void *) {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
@@ -203,7 +381,7 @@ void sender(void *) {
             while ((avail = client.available()) > 0) {
                 const int n = client.read(in, std::min<int>(avail, sizeof(in)));
                 if (n <= 0) break;
-                xStreamBufferSend(inbound, in, size_t(n), 0);
+                xStreamBufferSend(inbound, in, size_t(n), pdMS_TO_TICKS(1000));
             }
         }
         session.fetch_add(1);  // even: disconnected
@@ -283,6 +461,13 @@ void pumpCli() {
 }
 // Assemble TI packets: sync on the magic word, length from the header.
 void pumpData() {
+    if (otaActive) {  // flash writes stall the UART; radar data is dropped during an update
+        uint8_t junk[256];
+        while (uart_read_bytes(dataPort, junk, sizeof(junk), 0) > 0) {}
+        packetSize = 0;
+        haveFrame = false;
+        return;
+    }
     size_t buffered = 0;
     uart_get_buffered_data_len(dataPort, &buffered);
     if (buffered > 15 * 1024) uartOverflow.fetch_add(1);
@@ -317,20 +502,11 @@ void pumpData() {
     }
 }
 
-void switchApp(esp_partition_subtype_t subtype, const char *cmd) {
-    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_APP, subtype, nullptr);
-    if (!part || esp_ota_set_boot_partition(part) != ESP_OK) {
-        reply(cmd, "BOOT_SWITCH_FAILED", false);
-        return;
-    }
-    reply(cmd, "REBOOTING", true);
-    Serial.flush();
-    delay(300);
-    esp_restart();
-}
-
 void commandLine(const char *s, bool usb) {
-    if (!strcmp(s, "PING")) {
+    if (!usb && *s) netCommandSeen = true;
+    if (!usb && !strncmp(s, "C:OTA_", 6)) {
+        otaCommand(s);
+    } else if (!strcmp(s, "PING")) {
         note("PONG");
     } else if (!strcmp(s, "RESET_RUN")) {
         resetRadar();
@@ -351,7 +527,8 @@ void commandLine(const char *s, bool usb) {
             esp_restart();
         }
     } else if (!strcmp(s, "C:BOOT_USB_MODE")) {
-        switchApp(ESP_PARTITION_SUBTYPE_APP_OTA_0, "BOOT_USB_MODE");
+        // Both slots hold this bridge since wireless updates (A/B); USB mode needs a cable flash.
+        reply("BOOT_USB_MODE", "USB_MODE_NEEDS_CABLE_FLASH", false);
     } else if (!strncmp(s, "C:SET_SERIAL ", 13)) {
         if (!validSerial(s + 13)) reply(s + 2, "INVALID_SERIAL", false);
         else if (!storeNvs("hrs_id", "serial", s + 13, 0)) reply(s + 2, "STORE_FAILED", false);
@@ -367,11 +544,15 @@ void commandLine(const char *s, bool usb) {
                    true);
     } else if (!strcmp(s, "C:serialStatus")) {
         const uint64_t mac = ESP.getEfuseMac();
-        char info[112];
-        snprintf(info, sizeof(info), "serial=%s provisional=%d time=host fall=%u mac=%02X%02X%02X%02X%02X%02X",
+        char info[200], build[9] = "";
+        esp_ota_get_app_elf_sha256(build, sizeof(build));
+        snprintf(info, sizeof(info),
+                 "serial=%s provisional=%d time=host fall=%u mac=%02X%02X%02X%02X%02X%02X part=app%d ota=%s "
+                 "build=%s proto=%s",
                  serialNo, int(strlen(serialNo) != 13), unsigned(loadFallCode()), unsigned(mac & 0xff), unsigned((mac >> 8) & 0xff),
                  unsigned((mac >> 16) & 0xff), unsigned((mac >> 24) & 0xff), unsigned((mac >> 32) & 0xff),
-                 unsigned((mac >> 40) & 0xff));
+                 unsigned((mac >> 40) & 0xff), slotIndex(esp_ota_get_running_partition()),
+                 otaNames[int(otaState)], build, kOtaMarker);
         reply("serialStatus", info, true);
     } else if (!strcmp(s, "C:profileStatus") || !strcmp(s, "C:WIFI_STATUS")) {
         const bool online = configured && WiFi.status() == WL_CONNECTED;
@@ -406,17 +587,21 @@ void feed(char c, bool usb, char *buf, size_t &size, size_t cap) {
         size = 0;
     }
 }
-char netCommand[300];
+char netCommand[kNetLine];
 size_t netCommandSize = 0;
 } // namespace
+
+// Arduino marks a new image valid at boot unless told otherwise; otaBoot() decides.
+extern "C" bool verifyRollbackLater() { return true; }
 
 void setup() {
     esp_bt_mem_release(ESP_BT_MODE_BTDM);
     Serial.setRxBufferSize(1024);
     Serial.begin(921600);
+    otaBoot();
     freeSlots = xQueueCreate(kSlots, 1);
     sendSlots = xQueueCreate(kSlots, 1);
-    inbound = xStreamBufferCreate(512, 1);
+    inbound = xStreamBufferCreate(4096, 1);
     for (uint8_t i = 0; i < kSlots; ++i) {
         slots[i] = static_cast<uint8_t *>(malloc(kSlotBytes));
         if (slots[i]) xQueueSend(freeSlots, &i, 0);
@@ -427,8 +612,8 @@ void setup() {
                       startUart(dataPort, 921600, -1, 18, 16 * 1024);
     if (configured) xTaskCreatePinnedToCore(sender, "hrs-wifi-tx", 8192, nullptr, 2, nullptr, 0);
     char banner[96];
-    snprintf(banner, sizeof(banner), "HRS_WIFI_BRIDGE %s serial=%s", !uart ? "UART_INIT_FAILED" :
-             configured ? "READY" : "WIFI_UNCONFIGURED", serialNo);
+    snprintf(banner, sizeof(banner), "HRS_WIFI_BRIDGE %s serial=%s ota=%s", !uart ? "UART_INIT_FAILED" :
+             configured ? "READY" : "WIFI_UNCONFIGURED", serialNo, otaNames[int(otaState)]);
     note(banner);
     if (uart) resetRadar();
 }
@@ -440,5 +625,7 @@ void loop() {
     while (Serial.available()) feed(char(Serial.read()), true, command, commandSize, sizeof(command));
     char c;
     while (xStreamBufferReceive(inbound, &c, 1, 0) == 1) feed(c, false, netCommand, netCommandSize, sizeof(netCommand));
+    if (otaActive && session.load() != otaSession) otaStop();  // the hub went away mid-update
+    otaTrialStep();
     delay(1);
 }

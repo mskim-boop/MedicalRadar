@@ -4,6 +4,8 @@ Each fake module speaks the bridge protocol: TLS-PSK, answers C:serialStatus,
 streams recorded TI packets as R8BR channel 3 + CRC32. Needs the local
 validation/samples captures and build/wifi/hrs-wifi-engine.exe.
 """
+import base64
+import hashlib
 import secrets
 import socket
 import ssl
@@ -158,8 +160,8 @@ class HubTest(unittest.TestCase):
         self.assertEqual(self.hub.devices["HRS-2026-0009"].sessions, 1)
 
 
-class StoreApiTest(unittest.TestCase):
-    """Real SQLite store + JSON API, two modules, assignment and history."""
+class ApiHarness(unittest.TestCase):
+    """Real SQLite store + JSON API on free ports (no tests of its own)."""
 
     @classmethod
     def setUpClass(cls):
@@ -205,6 +207,10 @@ class StoreApiTest(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, json.loads(e.read())
 
+
+class StoreApiTest(ApiHarness):
+    """Two modules, assignment and history."""
+
     def test_store_and_api(self):
         frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:300]
         fall = packets(SAMPLES / "03_fall" / "uart.bin")
@@ -244,6 +250,151 @@ class StoreApiTest(unittest.TestCase):
         live = {r["serial"]: r for r in self.call("/api/live")[1]}
         self.assertFalse(live["HRS-2026-0001"]["online"])   # stopped modules show offline, no stale values
         self.assertIsNone(live["HRS-2026-0001"]["heart"])
+
+
+
+class OtaFakeModule(threading.Thread):
+    """Bridge stand-in for the wireless update: A/B slots, trial, confirm or roll back."""
+
+    def __init__(self, port, key, serial, frames, outcome="confirm"):
+        super().__init__(daemon=True)
+        self.port, self.key, self.serial, self.frames, self.outcome = port, key, serial, frames, outcome
+        self.part, self.ota, self.build = 1, "none", "0ld0b1d0"
+        self.image = None
+        self.commands = []
+        self.finished = threading.Event()
+
+    def run(self):
+        while self.session() == "reboot":
+            if self.outcome == "confirm":
+                self.part, self.ota, self.build = 1 - self.part, "trial", "new0b1d0"
+            else:                      # the new image never confirms: the previous slot boots again
+                self.ota = "rolled_back"
+        self.finished.set()
+
+    def session(self):
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        ctx.minimum_version = ctx.maximum_version = ssl.TLSVersion.TLSv1_2
+        ctx.set_ciphers(CIPHER)
+        ctx.set_psk_client_callback(lambda hint: (IDENTITY, self.key))
+        seq, buf, sent, image, sha = 0, b"", 0, b"", ""
+        with socket.create_connection(("127.0.0.1", self.port)) as raw, ctx.wrap_socket(raw) as tls:
+            tls.settimeout(0.01)
+
+            def send(channel, text):
+                nonlocal seq
+                tls.sendall(record(channel, text.encode(), seq))
+                seq += 1
+
+            def reply(cmd, line, ok=True):
+                send(1, f"{cmd}\r\n{line}\n{'Done' if ok else 'Error -1'}\nmmwDemo:/>\n")
+
+            for packet in self.frames:
+                tls.settimeout(0.01)          # poll for commands, then send without a short timeout
+                try:
+                    buf += tls.recv(8192)
+                except (TimeoutError, ssl.SSLWantReadError, socket.timeout):
+                    pass
+                tls.settimeout(5)
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    cmd = line.decode()
+                    self.commands.append(cmd[:40])
+                    if cmd == "C:serialStatus":
+                        reply("serialStatus", f"serial={self.serial} provisional=0 time=host fall=0 mac=000000000001 "
+                                              f"part=app{self.part} ota={self.ota} build={self.build} proto=HRS_OTA_V1")
+                    elif cmd.startswith("C:OTA_BEGIN "):
+                        _, size, sha = cmd.split()
+                        image = b""
+                        reply("OTA_BEGIN", f"OTA_READY part=app{1 - self.part}")
+                    elif cmd.startswith("C:OTA_DATA "):
+                        _, offset, data = cmd.split()
+                        if int(offset) != len(image):
+                            reply("OTA_DATA", f"OTA_OFFSET expected={len(image)}", False)
+                            continue
+                        image += base64.b64decode(data)
+                        reply("OTA_DATA", f"OTA_OK {len(image)}")
+                    elif cmd == "C:OTA_END":
+                        if hashlib.sha256(image).hexdigest() != sha:
+                            reply("OTA_END", "OTA_SHA_MISMATCH", False)
+                            continue
+                        self.image = image
+                        reply("OTA_END", f"OTA_REBOOT part=app{1 - self.part}")
+                        time.sleep(0.2)
+                        return "reboot"
+                tls.sendall(record(3, packet + struct.pack("<I", zlib.crc32(packet)), seq))
+                seq += 1
+                sent += 1
+                if self.ota == "trial" and sent == 30:
+                    self.ota = "ok"
+                    send(0, f"OTA_CONFIRMED part=app{self.part}")
+                time.sleep(0.02)
+        return "end"
+
+
+class OtaTest(ApiHarness):
+    """Wireless update through POST /api/ota and the module's TLS session."""
+
+    def update(self, serial, image, action="ota"):
+        path = Path(self.tmp.name) / f"{serial}.bin"
+        path.write_bytes(image)
+        return self.call("/api/ota", {"serial": serial, "path": str(path)}, action)
+
+    def finish(self, serial, timeout=60):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = self.call(f"/api/ota?serial={serial}")[1]
+            if status.get("state") in ("confirmed", "rolled_back", "failed"):
+                return status
+            time.sleep(0.2)
+        self.fail("update did not finish")
+
+    def wait_connected(self, serial):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            dev = self.hub.devices.get(serial)
+            if dev is not None and dev.tls is not None and dev.fields:
+                return
+            time.sleep(0.1)
+        self.fail(f"{serial} did not connect")
+
+    def test_update_confirmed_and_rolled_back(self):
+        image = b"\xe9" + secrets.token_bytes(20_000) + b"HRS_OTA_V1" + secrets.token_bytes(3_000)
+        frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 3
+        good = OtaFakeModule(self.port, self.key, "HRS-2026-0011", frames)
+        bad = OtaFakeModule(self.port, self.key, "HRS-2026-0012", frames, outcome="rollback")
+        good.start(), bad.start()
+        self.wait_connected("HRS-2026-0011"), self.wait_connected("HRS-2026-0012")
+        # refused: no wireless-update marker, not an app image, missing action header
+        self.assertEqual(self.update("HRS-2026-0011", b"\xe9" + bytes(5000))[0], 400)
+        self.assertEqual(self.update("HRS-2026-0011", b"PK" + bytes(5000) + b"HRS_OTA_V1")[0], 400)
+        self.assertEqual(self.update("HRS-2026-0011", image, action=None)[0], 403)
+        self.assertEqual(self.call("/api/ota?serial=HRS-2026-0011")[0], 404)
+
+        self.assertEqual(self.update("HRS-2026-0011", image)[0], 200)
+        self.assertEqual(self.update("HRS-2026-0011", image)[0], 400)      # one update at a time
+        self.assertEqual(self.update("HRS-2026-0012", image)[0], 200)
+        ok, back = self.finish("HRS-2026-0011"), self.finish("HRS-2026-0012")
+        self.assertEqual(ok["state"], "confirmed", ok)
+        self.assertEqual((ok["part"], ok["fromBuild"], ok["build"], ok["sent"]), ("app0", "0ld0b1d0", "new0b1d0", len(image)))
+        self.assertEqual(good.image, image)
+        self.assertEqual(good.part, 0)
+        self.assertEqual(back["state"], "rolled_back", back)
+        self.assertEqual(bad.part, 1)
+        kinds = {(e["serial"], e["kind"]) for e in self.call("/api/events?kind=")[1]}
+        self.assertTrue({("HRS-2026-0011", "ota_started"), ("HRS-2026-0011", "ota_confirmed"),
+                         ("HRS-2026-0012", "ota_rolled_back")} <= kinds, kinds)
+        good.finished.wait(30), bad.finished.wait(30)
+
+    def test_module_without_update_support_is_refused(self):
+        plain = FakeModule(self.port, self.key, "HRS-2026-0013", packets(SAMPLES / "02_occupied" / "uart.bin")[:150], fps=20)
+        plain.start()
+        self.wait_connected("HRS-2026-0013")
+        code, body = self.update("HRS-2026-0013", b"\xe9" + bytes(5000) + b"HRS_OTA_V1")
+        self.assertEqual(code, 400)
+        self.assertIn("cable", body["error"])
+        plain.closed.wait(30)
 
 
 if __name__ == "__main__":
