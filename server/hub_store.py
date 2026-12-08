@@ -1,24 +1,53 @@
 """SQLite store for the MedicalRadar hub (one file, WAL, local time stamps).
 
-Tables: devices (serial -> room/bed assignment, last seen, HRP2), measurements
-(1 Hz summary rows), events (connect, disconnect, fall, ack, assignment) and
-calibrations (each HRP2 a module was seen with).
+Tables
+  devices        one row per module (serial, MAC, last IP, HRP2 in use, first/last seen)
+  beds           room / bed number (floor, ward, active, note)
+  installations  which module sat on which bed from when to when, with the
+                 installation values (height, tilt, distance, mount, position,
+                 installer, note) and the empty-room profile (HRP2) used there
+  profiles       HRP2 empty-room profiles by SHA-256 (the file itself)
+  measurements   1 Hz rows per module
+  events         connect, disconnect, fall, ack, installation, update ...
+
+Measurements stay keyed by module serial; bed history is the measurements of
+the modules installed on that bed during their installation periods, so a
+module swap keeps the bed's history continuous.
+
+A database of the first layout (devices.room / bed_no, calibrations) is
+migrated on open after a backup copy next to it.
 
   python -B server/hub_store.py import-csv [--db DB] [CSV ...]   # old hrs_<serial>_<date>.csv files
 """
 import argparse
 import csv
+import hashlib
 import sqlite3
+import struct
 import threading
 from datetime import datetime
 from pathlib import Path
 
 DEFAULT_DB = Path(r"C:\Users\JCOMS_Lab2\MedicalRadar_backups\medicalradar.db")
+VERSION = 2
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS devices (
-    serial TEXT PRIMARY KEY, mac TEXT, room TEXT, bed_no INTEGER, last_ip TEXT,
-    profile_path TEXT, profile_sha TEXT, first_seen TEXT, last_seen TEXT,
+    serial TEXT PRIMARY KEY, mac TEXT, last_ip TEXT, profile_path TEXT, profile_sha TEXT,
+    first_seen TEXT, last_seen TEXT);
+CREATE TABLE IF NOT EXISTS beds (
+    id INTEGER PRIMARY KEY, room TEXT NOT NULL, bed_no INTEGER NOT NULL, floor INTEGER, ward TEXT,
+    active INTEGER NOT NULL DEFAULT 1, note TEXT, created TEXT NOT NULL,
     UNIQUE (room, bed_no));
+CREATE TABLE IF NOT EXISTS installations (
+    id INTEGER PRIMARY KEY, serial TEXT NOT NULL, bed_id INTEGER NOT NULL REFERENCES beds (id),
+    installed_at TEXT NOT NULL, removed_at TEXT,
+    height_cm REAL, tilt_deg REAL, distance_cm REAL, mount TEXT, position TEXT,
+    profile_sha TEXT, installer TEXT, note TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS installations_serial_now ON installations (serial) WHERE removed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS installations_bed_now ON installations (bed_id) WHERE removed_at IS NULL;
+CREATE INDEX IF NOT EXISTS installations_bed ON installations (bed_id, installed_at);
+CREATE TABLE IF NOT EXISTS profiles (
+    sha TEXT PRIMARY KEY, data BLOB NOT NULL, serial TEXT, source_path TEXT, first_seen TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS measurements (
     serial TEXT NOT NULL, ts TEXT NOT NULL, presence TEXT NOT NULL,
     heart REAL, breath REAL, fall INTEGER NOT NULL,
@@ -27,14 +56,28 @@ CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, serial TEXT NOT NULL, ts TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_serial_ts ON events (serial, ts);
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
-CREATE TABLE IF NOT EXISTS calibrations (
-    serial TEXT NOT NULL, profile_sha TEXT NOT NULL, profile_path TEXT, first_seen TEXT,
-    PRIMARY KEY (serial, profile_sha));
 """
+# installation values: API name -> column
+FIELDS = {"heightCm": "height_cm", "tiltDeg": "tilt_deg", "distanceCm": "distance_cm", "mount": "mount",
+          "position": "position", "installer": "installer", "note": "note"}
+MOUNTS = ("wall", "ceiling", "stand", "other")
+# measurements of the modules installed on a bed, within their installation periods
+BED_ROWS = ("FROM measurements m JOIN installations i ON m.serial = i.serial AND m.ts >= i.installed_at "
+            "AND (i.removed_at IS NULL OR m.ts < i.removed_at) WHERE i.bed_id = ? AND m.ts >= ? AND m.ts <= ?")
 
 
 def stamp(when=None):
     return (when or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def hrp2_sha(data):
+    """SHA-256 of an HRP2 profile (44-byte header + payload, 4-byte aligned)."""
+    if len(data) < 44 or data[:4] != b"HRP2":
+        raise ValueError("not an HRP2 profile")
+    n = (44 + struct.unpack_from("<I", data, 4)[0] + 3) & ~3
+    if n > len(data) + 3:
+        raise ValueError("HRP2 profile is truncated")
+    return hashlib.sha256(data[:n]).hexdigest()
 
 
 class Store:
@@ -46,12 +89,58 @@ class Store:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=NORMAL")
+        old = {r["name"] for r in self.db.execute("PRAGMA table_info(devices)")}
+        if "room" in old:
+            self._migrate_v1()
         self.db.executescript(SCHEMA)
+        self.db.execute(f"PRAGMA user_version={VERSION}")
 
     def close(self):
         with self.lock:
             self.db.close()
 
+    # ---- migration from the first layout ----
+    def _migrate_v1(self):
+        backup = self.path.with_name(f"{self.path.stem}.v1-backup-{datetime.now():%Y%m%d-%H%M%S}{self.path.suffix}")
+        with sqlite3.connect(backup) as target:
+            self.db.backup(target)
+        db = self.db
+        # new tables first: executescript() would commit an open transaction
+        db.executescript(SCHEMA.replace("CREATE TABLE IF NOT EXISTS devices", "CREATE TABLE IF NOT EXISTS devices_v2"))
+        db.execute("DELETE FROM devices_v2")   # left empty by an earlier failed attempt, if any
+        db.execute("BEGIN")
+        try:
+            now = stamp()
+            for d in db.execute("SELECT * FROM devices").fetchall():
+                db.execute("INSERT INTO devices_v2 VALUES (?,?,?,?,?,?,?)",
+                           (d["serial"], d["mac"], d["last_ip"], d["profile_path"], d["profile_sha"],
+                            d["first_seen"], d["last_seen"]))
+                if d["room"] is None:
+                    continue
+                bed = self._bed_id(d["room"], d["bed_no"], now)
+                since = db.execute("SELECT MAX(ts) FROM events WHERE serial=? AND kind='assigned' AND detail=?",
+                                   (d["serial"], f"{d['room']}-{d['bed_no']}")).fetchone()[0]
+                db.execute("INSERT INTO installations (serial, bed_id, installed_at, profile_sha, note) "
+                           "VALUES (?,?,?,?,?)", (d["serial"], bed, since or d["first_seen"] or now, d["profile_sha"],
+                                                  "migrated from the first database layout"))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='calibrations'").fetchone():
+                for c in db.execute("SELECT * FROM calibrations").fetchall():
+                    path = Path(c["profile_path"] or "")
+                    if path.is_file():
+                        data = path.read_bytes()
+                        if hrp2_sha(data) == c["profile_sha"]:
+                            db.execute("INSERT OR IGNORE INTO profiles VALUES (?,?,?,?,?)",
+                                       (c["profile_sha"], data, c["serial"], str(path), c["first_seen"] or now))
+                db.execute("DROP TABLE calibrations")
+            db.execute("DROP TABLE devices")
+            db.execute("ALTER TABLE devices_v2 RENAME TO devices")
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        self.migrated_backup = backup
+
+    # ---- helpers (call with the lock held) ----
     def _write(self, sql, rows=None, many=False):
         with self.lock:
             if many:
@@ -65,6 +154,25 @@ class Store:
         with self.lock:
             return [dict(r) for r in self.db.execute(sql, args).fetchall()]
 
+    def _bed_id(self, room, bed_no, now):
+        self.db.execute("INSERT OR IGNORE INTO beds (room, bed_no, created) VALUES (?,?,?)", (room, bed_no, now))
+        return self.db.execute("SELECT id FROM beds WHERE room=? AND bed_no=?", (room, bed_no)).fetchone()[0]
+
+    def _end(self, where, args, now):
+        """Close active installations matching where; returns them."""
+        ended = self.db.execute(f"SELECT i.id, i.serial, b.room, b.bed_no FROM installations i JOIN beds b ON b.id=i.bed_id "
+                                f"WHERE i.removed_at IS NULL AND {where}", args).fetchall()
+        for row in ended:
+            self.db.execute("UPDATE installations SET removed_at=? WHERE id=?", (now, row["id"]))
+            self.db.execute("INSERT INTO events (serial, ts, kind, detail) VALUES (?,?,?,?)",
+                            (row["serial"], now, "uninstalled", f"{row['room']}-{row['bed_no']}"))
+        return ended
+
+    def _insert_profile(self, data, serial, source, now):
+        sha = hrp2_sha(data)
+        self.db.execute("INSERT OR IGNORE INTO profiles VALUES (?,?,?,?,?)", (sha, data, serial, source, now))
+        return sha
+
     # ---- hub callbacks ----
     def measurements(self, rows):
         self._write("INSERT OR REPLACE INTO measurements VALUES (?,?,?,?,?,?)",
@@ -74,7 +182,8 @@ class Store:
     def event(self, serial, kind, detail=""):
         self._write("INSERT INTO events (serial, ts, kind, detail) VALUES (?,?,?,?)", (serial, stamp(), kind, detail))
 
-    def device_seen(self, serial, mac, ip, profile_path, profile_sha):
+    def device_seen(self, serial, mac, ip, profile_path, profile_sha, profile_data=None):
+        """A module connected; keep the HRP2 it uses and give it to its installation if that has none."""
         now = stamp()
         with self.lock:
             self.db.execute("BEGIN")
@@ -83,48 +192,135 @@ class Store:
                 "VALUES (?,?,?,?,?,?,?) ON CONFLICT(serial) DO UPDATE SET mac=excluded.mac, last_ip=excluded.last_ip, "
                 "profile_path=excluded.profile_path, profile_sha=excluded.profile_sha, last_seen=excluded.last_seen",
                 (serial, mac, ip, profile_path, profile_sha, now, now))
-            self.db.execute("INSERT OR IGNORE INTO calibrations VALUES (?,?,?,?)",
-                            (serial, profile_sha, profile_path, now))
+            if profile_data is not None:
+                self._insert_profile(profile_data, serial, profile_path, now)
+            self.db.execute("UPDATE installations SET profile_sha=? WHERE serial=? AND removed_at IS NULL "
+                            "AND profile_sha IS NULL", (profile_sha, serial))
             self.db.execute("COMMIT")
 
     def touch(self, serials):
         now = stamp()
         self._write("UPDATE devices SET last_seen=? WHERE serial=?", [(now, s) for s in serials], many=True)
 
-    # ---- assignment ----
-    def assign(self, serial, room, bed_no):
-        """Put a module on room-bed (moving whatever module was there off it), or unassign with room=None."""
+    def installation_profile(self, serial):
+        """(sha, HRP2 bytes) of the module's current installation, or None."""
+        with self.lock:
+            row = self.db.execute("SELECT p.sha, p.data FROM installations i JOIN profiles p ON p.sha=i.profile_sha "
+                                  "WHERE i.serial=? AND i.removed_at IS NULL", (serial,)).fetchone()
+        return (row["sha"], bytes(row["data"])) if row else None
+
+    # ---- beds and installations ----
+    def save_bed(self, room, bed_no, floor=None, ward=None, active=None, note=None):
+        now = stamp()
+        with self.lock:
+            self.db.execute("BEGIN")
+            bed = self._bed_id(room, bed_no, now)
+            for column, value in (("floor", floor), ("ward", ward), ("active", active), ("note", note)):
+                if value is not None:
+                    self.db.execute(f"UPDATE beds SET {column}=? WHERE id=?", (value, bed))
+            if active == 0:
+                self._end("i.bed_id=?", (bed,), now)
+            self.db.execute("COMMIT")
+        return bed
+
+    def install(self, serial, room, bed_no, values=None, profile=None, profile_source=None):
+        """Put a module on a bed from now on, ending its previous installation and the bed's.
+
+        values: installation values by API name (FIELDS); profile: HRP2 bytes for this place.
+        """
+        values = values or {}
+        now = stamp()
         with self.lock:
             self.db.execute("BEGIN")
             try:
                 if self.db.execute("SELECT 1 FROM devices WHERE serial=?", (serial,)).fetchone() is None:
-                    self.db.execute("INSERT INTO devices (serial, first_seen) VALUES (?,?)", (serial, stamp()))
-                if room is not None:
-                    self.db.execute("UPDATE devices SET room=NULL, bed_no=NULL WHERE room=? AND bed_no=? AND serial<>?",
-                                    (room, bed_no, serial))
-                self.db.execute("UPDATE devices SET room=?, bed_no=? WHERE serial=?", (room, bed_no, serial))
+                    self.db.execute("INSERT INTO devices (serial, first_seen) VALUES (?,?)", (serial, now))
+                bed = self._bed_id(room, bed_no, now)
+                self.db.execute("UPDATE beds SET active=1 WHERE id=?", (bed,))
+                self._end("(i.serial=? OR i.bed_id=?)", (serial, bed), now)
+                sha = self._insert_profile(profile, serial, profile_source, now) if profile else None
+                columns = ["serial", "bed_id", "installed_at", "profile_sha"] + [FIELDS[k] for k in values]
+                cursor = self.db.execute(
+                    f"INSERT INTO installations ({', '.join(columns)}) VALUES ({', '.join('?' * len(columns))})",
+                    [serial, bed, now, sha] + list(values.values()))
                 self.db.execute("INSERT INTO events (serial, ts, kind, detail) VALUES (?,?,?,?)",
-                                (serial, stamp(), "assigned", f"{room}-{bed_no}" if room is not None else "none"))
+                                (serial, now, "installed", f"{room}-{bed_no}"))
                 self.db.execute("COMMIT")
             except Exception:
                 self.db.execute("ROLLBACK")
                 raise
+        return self.installations(installation=cursor.lastrowid)[0]
+
+    def uninstall(self, serial):
+        now = stamp()
+        with self.lock:
+            self.db.execute("BEGIN")
+            ended = self._end("i.serial=?", (serial,), now)
+            self.db.execute("COMMIT")
+        return len(ended)
+
+    def assign(self, serial, room, bed_no):
+        """First-layout call kept for the dashboard: install without values, or uninstall with room=None."""
+        if room is None:
+            self.uninstall(serial)
+        else:
+            self.install(serial, room, bed_no)
 
     # ---- queries ----
+    INSTALLATION = ("SELECT i.*, b.room, b.bed_no FROM installations i JOIN beds b ON b.id=i.bed_id")
+
+    def installations(self, serial=None, bed=None, current=False, installation=None):
+        sql, args, where = self.INSTALLATION, [], []
+        for clause, value in (("i.serial=?", serial), ("b.room=? AND b.bed_no=?", bed), ("i.id=?", installation)):
+            if value is not None:
+                where.append(clause)
+                args += list(value) if isinstance(value, tuple) else [value]
+        if current:
+            where.append("i.removed_at IS NULL")
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        return self._read(sql + " ORDER BY i.installed_at DESC, i.id DESC", args)
+
     def devices(self):
-        return self._read("SELECT * FROM devices ORDER BY room IS NULL, room, bed_no, serial")
+        """Modules with their current installation (room/bed_no None when not installed)."""
+        return self._read(
+            "SELECT d.*, b.room, b.bed_no, i.id AS installation_id, i.installed_at, i.height_cm, i.tilt_deg, "
+            "i.distance_cm, i.mount, i.position, i.installer, i.note, i.profile_sha AS installation_profile "
+            "FROM devices d LEFT JOIN installations i ON i.serial=d.serial AND i.removed_at IS NULL "
+            "LEFT JOIN beds b ON b.id=i.bed_id ORDER BY b.room IS NULL, b.room, b.bed_no, d.serial")
+
+    def beds(self):
+        return self._read(
+            "SELECT b.*, i.id AS installation_id, i.serial, i.installed_at, i.height_cm, i.tilt_deg, i.distance_cm, "
+            "i.mount, i.position, i.installer, i.note AS installation_note, i.profile_sha "
+            "FROM beds b LEFT JOIN installations i ON i.bed_id=b.id AND i.removed_at IS NULL "
+            "ORDER BY b.room, b.bed_no")
+
+    def bed_id(self, room, bed_no):
+        with self.lock:
+            row = self.db.execute("SELECT id FROM beds WHERE room=? AND bed_no=?", (room, bed_no)).fetchone()
+        return row[0] if row else None
 
     def history(self, serial, start, end, limit, step=1):
-        """1 Hz rows, or per-minute rows (step=60): mean heart/breath, any fall, 재실 > 공실 > 판정중."""
+        """1 Hz rows of one module, or per-minute rows (step=60): mean heart/breath, any fall, 재실 > 공실 > 판정중."""
+        return self._history("FROM measurements m WHERE m.serial=? AND m.ts>=? AND m.ts<=?",
+                             (serial, start, end), limit, step)
+
+    def bed_history(self, bed_id, start, end, limit, step=1):
+        """Rows of whichever module was installed on the bed at the time (with its serial)."""
+        return self._history(BED_ROWS, (bed_id, start, end), limit, step, with_serial=True)
+
+    def _history(self, source, args, limit, step, with_serial=False):
         if step == 60:
+            serial = ", MAX(m.serial) AS serial" if with_serial else ""
             return self._read(
-                "SELECT substr(ts,1,16)||':00' AS ts, "
-                "CASE WHEN SUM(presence='재실')>0 THEN '재실' WHEN SUM(presence='공실')>0 THEN '공실' "
-                "ELSE '판정중' END AS presence, ROUND(AVG(heart),1) AS heart, ROUND(AVG(breath),1) AS breath, "
-                "MAX(fall) AS fall FROM measurements WHERE serial=? AND ts>=? AND ts<=? "
-                "GROUP BY substr(ts,1,16) ORDER BY 1 LIMIT ?", (serial, start, end, limit))
-        return self._read("SELECT ts, presence, heart, breath, fall FROM measurements "
-                          "WHERE serial=? AND ts>=? AND ts<=? ORDER BY ts LIMIT ?", (serial, start, end, limit))
+                "SELECT substr(m.ts,1,16)||':00' AS ts, "
+                "CASE WHEN SUM(m.presence='재실')>0 THEN '재실' WHEN SUM(m.presence='공실')>0 THEN '공실' "
+                f"ELSE '판정중' END AS presence, ROUND(AVG(m.heart),1) AS heart, ROUND(AVG(m.breath),1) AS breath, "
+                f"MAX(m.fall) AS fall{serial} {source} GROUP BY substr(m.ts,1,16) ORDER BY 1 LIMIT ?", (*args, limit))
+        serial = ", m.serial" if with_serial else ""
+        return self._read(f"SELECT m.ts, m.presence, m.heart, m.breath, m.fall{serial} {source} ORDER BY m.ts LIMIT ?",
+                          (*args, limit))
 
     def events(self, serial, start, end, kind, limit):
         sql, args = "SELECT serial, ts, kind, detail FROM events WHERE ts>=? AND ts<=?", [start, end]
@@ -134,7 +330,7 @@ class Store:
             sql, args = sql + " AND kind=?", args + [kind]
         return self._read(sql + " ORDER BY ts DESC, id DESC LIMIT ?", args + [limit])
 
-    # ---- migration ----
+    # ---- migration of old CSV files ----
     def import_csv(self, path):
         """Old 1 Hz CSV (날짜,시간,시리얼,재실,심박,호흡,낙상) -> measurements. Returns rows imported."""
         with open(path, encoding="utf-8-sig", newline="") as f:

@@ -1,16 +1,24 @@
 """Local JSON API of the MedicalRadar hub (127.0.0.1 only), used by the Flutter dashboard.
 
 GET  /api/health
-GET  /api/devices                      modules with assignment, online state and firmware (slot, build)
+GET  /api/devices                      modules with current installation, online state and firmware
+GET  /api/beds                         beds with the module installed now (and its installation values)
+GET  /api/installations?serial=|label=&current=1   installation history (newest first)
 GET  /api/live                         latest 1 Hz row per module (bed label = "<room>-<bedNo>")
 GET  /api/history?serial=|label=&from=&to=&limit=&step=1|60   (60: per-minute means)
-GET  /api/events?serial=&from=&to=&kind=&limit=
-POST /api/assign    {"serial": "...", "room": "302", "bedNo": 1}   (room null = unassign)
-POST /api/fall-ack  {"serial": "..."}
-POST /api/ota       {"serial": "...", "path": "C:/.../firmware.bin"}   wireless firmware update (hub_ota.py)
+                                       label: the bed's rows across module swaps (each row has its serial)
+GET  /api/events?serial=|label=&from=&to=&kind=&limit=
+POST /api/beds       {"room": "302", "bedNo": 1, "floor": 3, "ward": "...", "active": true, "note": "..."}
+POST /api/install    {"serial", "room", "bedNo", "heightCm", "tiltDeg", "distanceCm",
+                      "mount": wall|ceiling|stand|other, "position", "installer", "note",
+                      "profilePath": "C:/.../room.hrp2"}   ends the module's and the bed's previous installation
+POST /api/uninstall  {"serial": "..."}
+POST /api/assign     {"serial", "room", "bedNo"}   install without values (room null = uninstall)
+POST /api/fall-ack   {"serial": "..."}
+POST /api/ota        {"serial": "...", "path": "C:/.../firmware.bin"}   wireless firmware update (hub_ota.py)
 GET  /api/ota?serial=                  progress / result of the last update of a module
 
-POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <assign|fall-ack|ota>".
+POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>".
 Times are local "YYYY-MM-DD HH:MM:SS".
 """
 import json
@@ -19,32 +27,99 @@ import threading
 import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+
+from hub_store import FIELDS, MOUNTS, hrp2_sha
 
 SERIAL = re.compile(r"^HRS-(\d{4}-\d{4}|[0-9A-F]{6})$")
 TIME = re.compile(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$")
+LABEL = re.compile(r"^(\d{3,4})-(\d{1,2})$")
 HISTORY_LIMIT = 7 * 86400
+NUMBERS = {"heightCm": (0, 1000), "tiltDeg": (-90, 90), "distanceCm": (0, 2000)}
 
 
-def label(dev):
-    return f"{dev['room']}-{dev['bed_no']}" if dev.get("room") is not None else None
+def label(row):
+    return f"{row['room']}-{row['bed_no']}" if row.get("room") is not None else None
+
+
+def installation(row, prefix=""):
+    """An installations row (or the joined columns of one) as API JSON."""
+    if row.get(prefix + "id" if prefix else "id") is None:
+        return None
+    out = {"id": row[prefix + "id"], "installedAt": row["installed_at"]}
+    if "serial" in row:
+        out["serial"] = row["serial"]
+    if "removed_at" in row:
+        out.update(room=row["room"], bedNo=row["bed_no"], label=label(row), removedAt=row["removed_at"])
+    for name, column in FIELDS.items():
+        key = "installation_note" if column == "note" and "installation_note" in row else column
+        out[name] = row.get(key)
+    out["profileSha"] = row.get("installation_profile", row.get("profile_sha"))
+    return out
+
+
+def serial_of(body):
+    serial = str(body.get("serial", ""))
+    if not SERIAL.match(serial):
+        raise ValueError("serial must look like HRS-2026-0001")
+    return serial
+
+
+def bed_of(body):
+    room, bed = body.get("room"), body.get("bedNo")
+    if not (re.fullmatch(r"\d{3,4}", str(room)) and isinstance(bed, int) and not isinstance(bed, bool) and 1 <= bed <= 99):
+        raise ValueError("room must be digits like 302 and bedNo 1-99")
+    return str(room), bed
+
+
+def values_of(body):
+    out = {}
+    for name in FIELDS:
+        if body.get(name) is None:
+            continue
+        value = body[name]
+        if name in NUMBERS:
+            low, high = NUMBERS[name]
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not low <= value <= high:
+                raise ValueError(f"{name} must be a number {low}..{high}")
+        elif name == "mount":
+            if value not in MOUNTS:
+                raise ValueError(f"mount must be one of {', '.join(MOUNTS)}")
+        elif not isinstance(value, str) or len(value) > 200:
+            raise ValueError(f"{name} must be text up to 200 characters")
+        out[name] = value
+    return out
 
 
 class Api:
     def __init__(self, hub, store):
         self.hub, self.store = hub, store
 
-    def devices(self):
-        now = time.monotonic()
+    def connected(self):
         with self.hub.lock:
-            live = dict(self.hub.devices)
+            return dict(self.hub.devices)
+
+    def devices(self):
+        now, live = time.monotonic(), self.connected()
         out = []
         for d in self.store.devices():
             dev = live.get(d["serial"])
             out.append({"serial": d["serial"], "mac": d["mac"], "room": d["room"], "bedNo": d["bed_no"],
                         "label": label(d), "online": bool(dev and dev.online(now)), "lastSeen": d["last_seen"],
                         "lastIp": d["last_ip"], "profileSha": d["profile_sha"],
+                        "installation": installation(d, "installation_"),
                         "firmware": {k: dev.fields.get(k) for k in ("part", "ota", "build", "proto")} if dev else None})
+        return out
+
+    def beds(self):
+        now, live = time.monotonic(), self.connected()
+        out = []
+        for b in self.store.beds():
+            dev = live.get(b["serial"]) if b["serial"] else None
+            out.append({"id": b["id"], "room": b["room"], "bedNo": b["bed_no"], "label": label(b), "floor": b["floor"],
+                        "ward": b["ward"], "active": bool(b["active"]), "note": b["note"],
+                        "installation": installation(b, "installation_"), "online": bool(dev and dev.online(now))})
         return out
 
     def live(self):
@@ -61,12 +136,23 @@ class Api:
                          "fall": bool(row and row["fall"])})
         return rows
 
+    @staticmethod
+    def bed_label(query):
+        text = (query.get("label") or [""])[0]
+        if not text:
+            return None
+        match = LABEL.match(text)
+        if not match:
+            raise ValueError("label must look like 302-1")
+        return match.group(1), int(match.group(2))
+
     def serial_for(self, query):
-        serial = (query.get("serial") or [""])[0]
-        bed = (query.get("label") or [""])[0]
+        """serial=, or the module installed now on label=."""
+        bed = self.bed_label(query)
         if bed:
-            serial = next((d["serial"] for d in self.devices() if d["label"] == bed), "")
-        return serial
+            now = self.store.installations(bed=bed, current=True)
+            return now[0]["serial"] if now else ""
+        return (query.get("serial") or [""])[0]
 
     @staticmethod
     def span(query):
@@ -83,19 +169,33 @@ class Api:
     def get(self, path, query):
         if path == "/api/health":
             return {"ok": True, "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "modules": len(self.store.devices())}
+                    "modules": len(self.store.devices()), "beds": len(self.store.beds())}
         if path == "/api/devices":
             return self.devices()
+        if path == "/api/beds":
+            return self.beds()
+        if path == "/api/installations":
+            serial = (query.get("serial") or [None])[0]
+            current = (query.get("current") or ["0"])[0] in ("1", "true")
+            return [installation(r) for r in self.store.installations(serial=serial, bed=self.bed_label(query),
+                                                                       current=current)]
         if path == "/api/live":
             return self.live()
         if path == "/api/history":
-            serial = self.serial_for(query)
-            if not serial:
-                raise LookupError("unknown serial or bed label")
             start, end, limit = self.span(query)
             step = int((query.get("step") or ["1"])[0])
             if step not in (1, 60):
                 raise ValueError("step must be 1 or 60 seconds")
+            bed = self.bed_label(query)
+            if bed:
+                bed_id = self.store.bed_id(*bed)
+                if bed_id is None:
+                    raise LookupError("unknown bed label")
+                return {"label": f"{bed[0]}-{bed[1]}", "serial": self.serial_for(query) or None, "step": step,
+                        "rows": self.store.bed_history(bed_id, start, end, limit, step)}
+            serial = self.serial_for(query)
+            if not serial:
+                raise LookupError("unknown serial or bed label")
             return {"serial": serial, "step": step, "rows": self.store.history(serial, start, end, limit, step)}
         if path == "/api/events":
             start, end, limit = self.span(query)
@@ -109,14 +209,39 @@ class Api:
         raise LookupError("not found")
 
     def post(self, path, body):
-        serial = body.get("serial", "")
-        if not SERIAL.match(str(serial)):
-            raise ValueError("serial must look like HRS-2026-0001")
+        if path == "/api/beds":
+            room, bed = bed_of(body)
+            active = body.get("active")
+            floor = body.get("floor")
+            if floor is not None and (isinstance(floor, bool) or not isinstance(floor, int) or not -5 <= floor <= 99):
+                raise ValueError("floor must be a whole number")
+            for name in ("ward", "note"):
+                if body.get(name) is not None and (not isinstance(body[name], str) or len(body[name]) > 200):
+                    raise ValueError(f"{name} must be text up to 200 characters")
+            bed_id = self.store.save_bed(room, bed, floor, body.get("ward"), None if active is None else int(bool(active)),
+                                         body.get("note"))
+            return {"ok": True, "id": bed_id}
+        serial = serial_of(body)
+        if path == "/api/install":
+            room, bed = bed_of(body)
+            values, profile, source = values_of(body), None, None
+            if body.get("profilePath"):
+                source = Path(str(body["profilePath"]))
+                try:
+                    profile = source.read_bytes()
+                except OSError as error:
+                    raise ValueError(f"cannot read {source}: {error.strerror}") from None
+                hrp2_sha(profile)   # refuse anything that is not an HRP2 profile
+            row = self.store.install(serial, room, bed, values, profile, str(source) if source else None)
+            reconnect = bool(profile) and self.hub.refresh_profile(serial)
+            return {"ok": True, "installation": installation(row), "reconnected": reconnect}
+        if path == "/api/uninstall":
+            return {"ok": True, "ended": self.store.uninstall(serial)}
         if path == "/api/assign":
-            room, bed = body.get("room"), body.get("bedNo")
-            if room is not None and not (re.fullmatch(r"\d{3,4}", str(room)) and isinstance(bed, int) and 1 <= bed <= 99):
-                raise ValueError("room must be digits like 302 and bedNo 1-99")
-            self.store.assign(serial, None if room is None else str(room), bed if room is not None else None)
+            if body.get("room") is None:
+                self.store.uninstall(serial)
+            else:
+                self.store.install(serial, *bed_of(body))
             return {"ok": True}
         if path == "/api/fall-ack":
             with self.hub.lock:

@@ -239,7 +239,9 @@ class StoreApiTest(ApiHarness):
         self.assertTrue(any(r["fall"] for r in hist["rows"]))
         events = self.call("/api/events?serial=HRS-2026-0002")[1]
         kinds = {e["kind"] for e in events}
-        self.assertTrue({"connected", "fall_suspected", "assigned", "disconnected"} <= kinds, kinds)
+        self.assertTrue({"connected", "fall_suspected", "installed", "disconnected"} <= kinds, kinds)
+        moved = {e["kind"] for e in self.call("/api/events?serial=HRS-2026-0001")[1]}
+        self.assertIn("uninstalled", moved)          # 0001 was moved off 302-1 by 0002's installation
         self.assertEqual(self.call("/api/history?label=999-9")[0], 404)
         code, minutes = self.call("/api/history?label=302-1&step=60")
         self.assertEqual(code, 200)
@@ -395,6 +397,110 @@ class OtaTest(ApiHarness):
         self.assertEqual(code, 400)
         self.assertIn("cable", body["error"])
         plain.closed.wait(30)
+
+
+
+class InstallationTest(ApiHarness):
+    """Beds, installation history, profiles in the DB, bed history across a module swap, migration."""
+
+    def test_install_values_profile_and_bed_history(self):
+        store = self.store
+        bad = {"serial": "HRS-2026-0031", "room": "401", "bedNo": 2}
+        self.assertEqual(self.call("/api/install", {**bad, "mount": "floor"}, "install")[0], 400)
+        self.assertEqual(self.call("/api/install", {**bad, "heightCm": "high"}, "install")[0], 400)
+        self.assertEqual(self.call("/api/install", {**bad, "profilePath": __file__}, "install")[0], 400)   # not HRP2
+        self.assertEqual(self.call("/api/beds", {"room": "401", "bedNo": 2, "floor": 4, "ward": "4W"}, "beds")[0], 200)
+        code, body = self.call("/api/install", {**bad, "heightCm": 210, "tiltDeg": -30, "distanceCm": 150,
+                                                "mount": "wall", "position": "headboard wall", "installer": "lab",
+                                                "note": "first", "profilePath": str(PROFILE)}, "install")
+        self.assertEqual(code, 200, body)
+        first = body["installation"]
+        self.assertEqual((first["label"], first["heightCm"], first["mount"], first["removedAt"]), ("401-2", 210, "wall", None))
+        self.assertEqual(first["profileSha"], hubmod.hrp2_sha(PROFILE.read_bytes()))
+        # the hub now takes the engine profile from the DB
+        cache = self.hub.profile_for("HRS-2026-0031")
+        self.assertEqual(cache.read_bytes(), PROFILE.read_bytes())
+        self.assertEqual(cache.parent.name, "profile-cache")
+        bed = next(b for b in self.call("/api/beds")[1] if b["label"] == "401-2")
+        self.assertEqual((bed["floor"], bed["ward"], bed["installation"]["serial"], bed["installation"]["tiltDeg"]),
+                         (4, "4W", "HRS-2026-0031", -30))
+        # module swap on the same bed: rows of each module only within its own installation
+        store.measurements([{"serial": "HRS-2026-0031", "date": "2026-12-01", "time": f"10:00:{s:02d}", "presence": "재실",
+                             "heart_bpm": 70.0, "respiration_per_min": 15.0, "fall": False} for s in range(30)])
+        code, body = self.call("/api/install", {"serial": "HRS-2026-0032", "room": "401", "bedNo": 2,
+                                                "heightCm": 200}, "install")
+        self.assertEqual(code, 200, body)
+        bed_id = store.bed_id("401", 2)
+        with store.lock:
+            store.db.execute("UPDATE installations SET installed_at='2026-12-01 09:00:00', "
+                             "removed_at='2026-12-01 10:00:20' WHERE serial='HRS-2026-0031'")
+            store.db.execute("UPDATE installations SET installed_at='2026-12-01 10:00:20' WHERE serial='HRS-2026-0032'")
+        store.measurements([{"serial": "HRS-2026-0032", "date": "2026-12-01", "time": f"10:00:{s:02d}", "presence": "재실",
+                             "heart_bpm": 80.0, "respiration_per_min": 16.0, "fall": s == 40} for s in range(20, 50)])
+        rows = store.bed_history(bed_id, "2026-12-01", "2026-12-01 23:59:59", 1000)
+        self.assertEqual(len(rows), 50)                                  # 20 s of 0031, then 30 s of 0032
+        self.assertEqual({r["serial"] for r in rows[:20]}, {"HRS-2026-0031"})
+        self.assertEqual({r["serial"] for r in rows[20:]}, {"HRS-2026-0032"})
+        code, hist = self.call("/api/history?label=401-2&from=2026-12-01&to=2026-12-01&step=60")
+        self.assertEqual(code, 200)
+        self.assertEqual((hist["serial"], len(hist["rows"]), hist["rows"][0]["fall"]), ("HRS-2026-0032", 1, 1))
+        self.assertAlmostEqual(hist["rows"][0]["heart"], 76.0)            # (20*70 + 30*80) / 50
+        history = self.call("/api/installations?label=401-2")[1]
+        self.assertEqual([h["serial"] for h in history], ["HRS-2026-0032", "HRS-2026-0031"])
+        self.assertEqual(history[1]["removedAt"], "2026-12-01 10:00:20")
+        # uninstall, then deactivating a bed ends its installation too
+        self.assertEqual(self.call("/api/uninstall", {"serial": "HRS-2026-0032"}, "uninstall")[1]["ended"], 1)
+        self.assertEqual(self.call("/api/installations?label=401-2&current=1")[1], [])
+        self.call("/api/install", {"serial": "HRS-2026-0033", "room": "402", "bedNo": 1}, "install")
+        self.call("/api/beds", {"room": "402", "bedNo": 1, "active": False}, "beds")
+        bed = next(b for b in self.call("/api/beds")[1] if b["label"] == "402-1")
+        self.assertEqual((bed["active"], bed["installation"]), (False, None))
+        kinds = [e["kind"] for e in self.call("/api/events?serial=HRS-2026-0031&from=2026-01-01")[1]]
+        self.assertIn("installed", kinds)
+        self.assertIn("uninstalled", kinds)
+
+    def test_first_layout_database_is_migrated(self):
+        import sqlite3
+        from hub_store import Store as SqlStore
+        path = Path(self.tmp.name) / "v1.db"
+        db = sqlite3.connect(path)
+        db.executescript("""
+            CREATE TABLE devices (serial TEXT PRIMARY KEY, mac TEXT, room TEXT, bed_no INTEGER, last_ip TEXT,
+                profile_path TEXT, profile_sha TEXT, first_seen TEXT, last_seen TEXT, UNIQUE (room, bed_no));
+            CREATE TABLE measurements (serial TEXT NOT NULL, ts TEXT NOT NULL, presence TEXT NOT NULL,
+                heart REAL, breath REAL, fall INTEGER NOT NULL, PRIMARY KEY (serial, ts)) WITHOUT ROWID;
+            CREATE TABLE events (id INTEGER PRIMARY KEY, serial TEXT NOT NULL, ts TEXT NOT NULL, kind TEXT NOT NULL,
+                detail TEXT);
+            CREATE TABLE calibrations (serial TEXT NOT NULL, profile_sha TEXT NOT NULL, profile_path TEXT,
+                first_seen TEXT, PRIMARY KEY (serial, profile_sha));""")
+        sha = hubmod.hrp2_sha(PROFILE.read_bytes())
+        db.execute("INSERT INTO devices VALUES ('HRS-2026-0001','4C7525DA887C','302',1,'192.168.0.9',?,?,"
+                   "'2026-12-07 15:18:00','2026-12-07 18:00:00')", (str(PROFILE), sha))
+        db.execute("INSERT INTO devices VALUES ('HRS-2026-0002',NULL,NULL,NULL,NULL,NULL,NULL,'2026-12-07 15:00:00',NULL)")
+        db.execute("INSERT INTO events (serial, ts, kind, detail) VALUES ('HRS-2026-0001','2026-12-07 17:55:30',"
+                   "'assigned','302-1')")
+        db.execute("INSERT INTO measurements VALUES ('HRS-2026-0001','2026-12-07 17:56:00','재실',84.7,9.2,0)")
+        db.execute("INSERT INTO calibrations VALUES ('HRS-2026-0001',?,?,'2026-12-07 15:18:00')", (sha, str(PROFILE)))
+        db.commit()
+        db.close()
+        store = SqlStore(path)
+        try:
+            self.assertTrue(store.migrated_backup.is_file())
+            columns = {r["name"] for r in store.db.execute("PRAGMA table_info(devices)")}
+            self.assertNotIn("room", columns)
+            self.assertIsNone(store.db.execute("SELECT 1 FROM sqlite_master WHERE name='calibrations'").fetchone())
+            self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 2)
+            [inst] = store.installations()
+            self.assertEqual((inst["serial"], inst["room"], inst["bed_no"], inst["installed_at"], inst["profile_sha"]),
+                             ("HRS-2026-0001", "302", 1, "2026-12-07 17:55:30", sha))
+            self.assertEqual(store.installation_profile("HRS-2026-0001"), (sha, PROFILE.read_bytes()))
+            self.assertEqual(len(store.devices()), 2)
+            self.assertEqual(len(store.bed_history(store.bed_id("302", 1), "2026-12-07", "2026-12-07 23:59:59", 10)), 1)
+        finally:
+            store.close()
+        reopened = SqlStore(path)          # second open: nothing left to migrate
+        self.assertFalse(hasattr(reopened, "migrated_backup"))
+        reopened.close()
 
 
 if __name__ == "__main__":

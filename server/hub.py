@@ -15,7 +15,6 @@ socket://127.0.0.1:55012 for the existing monitor, dashboard and hr_compare;
 --legacy-serial picks the module (default: the first one connected).
 """
 import argparse
-import hashlib
 import queue
 import select
 import socket
@@ -32,7 +31,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from hub_api import Api, serve  # noqa: E402
 from hub_ota import OtaJob, check_image  # noqa: E402
-from hub_store import DEFAULT_DB, Store  # noqa: E402
+from hub_store import DEFAULT_DB, Store, hrp2_sha  # noqa: E402
 from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, LOCAL_PORT,  # noqa: E402
                           VITALS_HOLD, crc_line, key_bytes, read_record, record)
 
@@ -40,12 +39,6 @@ FRAME_TIMEOUT = 2.0      # radar runs at 10 frames/s
 HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
 PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}
 CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "departure", 5: "manual"}
-
-
-def hrp2_sha(path):
-    data = Path(path).read_bytes()
-    n = (44 + struct.unpack_from("<I", data, 4)[0] + 3) & ~3
-    return hashlib.sha256(data[:n]).hexdigest()
 
 
 class TlsStream:
@@ -101,7 +94,8 @@ class Device:
 
     def __init__(self, hub, serial, profile):
         self.hub, self.serial, self.profile = hub, serial, Path(profile)
-        self.profile_sha = hrp2_sha(profile)
+        self.profile_data = self.profile.read_bytes()
+        self.profile_sha = hrp2_sha(self.profile_data)
         self.engine_lock = threading.Lock()
         self.send_lock = threading.Lock()
         self.tls = None
@@ -219,21 +213,52 @@ class Hub:
 
     # ---- devices ----
     def profile_for(self, serial):
+        """HRP2 for a module: its installation's profile in the DB, else DIR/<serial>.hrp2, else the default."""
+        found = self.store.installation_profile(serial) if hasattr(self.store, "installation_profile") else None
+        if found:
+            sha, data = found
+            cache = self.store.path.parent / "profile-cache" / f"{sha}.hrp2"   # the engine reads a file
+            if not cache.is_file():
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(data)
+            return cache
         if self.profiles and (self.profiles / f"{serial}.hrp2").is_file():
             return self.profiles / f"{serial}.hrp2"
         return self.default_profile
 
     def device(self, serial):
+        """The module's Device; a disconnected one is rebuilt when its profile changed (new installation)."""
+        profile = self.profile_for(serial)
+        if profile is None:
+            raise RuntimeError(f"{serial}: no HRP2 profile (install one, or {self.profiles}/{serial}.hrp2)")
         with self.lock:
             dev = self.devices.get(serial)
+        if dev is not None and dev.tls is None and dev.ota is None and dev.profile_sha != hrp2_sha(profile.read_bytes()):
+            self.event(dev, "profile_changed", f"{dev.profile_sha[:16]} -> {profile.name}")
+            dev.close()
+            with self.lock:
+                self.devices.pop(serial, None)
+            dev = None
         if dev is None:
-            profile = self.profile_for(serial)
-            if profile is None:
-                raise RuntimeError(f"{serial}: no HRP2 profile ({self.profiles}/{serial}.hrp2)")
             dev = Device(self, serial, profile)
             with self.lock:
                 dev = self.devices.setdefault(serial, dev)
         return dev
+
+    def refresh_profile(self, serial):
+        """After a new installation profile: drop the module's session so it reconnects with that profile."""
+        with self.lock:
+            dev = self.devices.get(serial)
+        if dev is None or dev.tls is None or dev.ota is not None:
+            return False
+        found = self.store.installation_profile(serial) if hasattr(self.store, "installation_profile") else None
+        if not found or found[0] == dev.profile_sha:
+            return False
+        try:
+            dev.tls.tls.shutdown(socket.SHUT_RDWR)   # the module reconnects within ~2 s
+        except OSError:
+            pass
+        return True
 
     def start_ota(self, serial, path):
         with self.lock:
@@ -314,7 +339,7 @@ class Hub:
         if self.legacy_serial is None:
             self.legacy_serial = serial
         if self.store:
-            self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha)
+            self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha, dev.profile_data)
         self.event(dev, "connected", address)
         if dev.ota is not None:
             dev.ota.on_hello(fields)
