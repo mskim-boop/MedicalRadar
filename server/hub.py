@@ -114,6 +114,7 @@ class Device:
         self.wifi = {}            # last C:WIFI_STATUS (hub_wifi.py)
         self.wifi_push = None     # (list id, monotonic time) of a Wi-Fi list sent and not yet answered
         self.wifi_scan = None     # {event, result} of a C:WIFI_SCAN waiting for its answer
+        self.hub_push = None      # ("a.b.c.d:port", monotonic time) of a hub address sent, not answered
         self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
@@ -200,8 +201,8 @@ class Device:
 
     def wifi_busy(self):
         from hub_wifi import PUSH_WAIT
-        push = self.wifi_push
-        return bool(push) and time.monotonic() - push[1] < PUSH_WAIT
+        now = time.monotonic()
+        return any(push and now - push[1] < PUSH_WAIT for push in (self.wifi_push, self.hub_push))
 
     def close(self):
         self.engine.kill()
@@ -434,6 +435,8 @@ class Hub:
                     self.wifi.on_status(dev, payload)
                 elif channel == 1 and payload.startswith(b"WIFI_NETS"):
                     self.wifi.on_reply(dev, payload)
+                elif channel == 1 and payload.startswith(b"HUB_ADDR"):
+                    self.wifi.on_hub_reply(dev, payload)
                 elif channel == 0 and payload.startswith(b"WIFI_NETS_CONFIRMED"):
                     dev.command("C:WIFI_STATUS")
                 elif self.legacy_device() is dev:
