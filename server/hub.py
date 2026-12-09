@@ -580,6 +580,9 @@ def build_parser():
                         "suspected fall are kept until deleted by hand; 0 = no recording)")
     p.add_argument("--api-allow", default="",
                    help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
+    p.add_argument("--dashboard-feed", default="mskim-boop/jcoms_health_dash",
+                   help="GitHub repository whose latest release carries dashboard builds for the dashboards "
+                        "to update from (dashboard_feed.py; empty = off)")
     return p
 
 
@@ -591,9 +594,14 @@ def main(argv=None):
     hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store, recorder=recorder)
     if args.api_port:
         allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
-        serve(Api(hub, store), args.api_port, args.api_bind, allow)
+        api = Api(hub, store)
+        serve(api, args.api_port, args.api_bind, allow)
         print(f"dashboard API http://{args.api_bind}:{args.api_port}/api/live"
               + (f" (also for {', '.join(allow)})" if allow else ""), flush=True)
+        if args.dashboard_feed:
+            from dashboard_feed import GithubFeed
+            GithubFeed(api.dashboard_dir, args.dashboard_feed,
+                       log=lambda text: print(text, flush=True)).start()
     threading.Thread(target=hub.serve_legacy, args=(args.legacy_port,), daemon=True).start()
     try:
         hub.listen(args.bind, args.port, key_bytes(args.key_file))

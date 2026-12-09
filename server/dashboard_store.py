@@ -24,7 +24,7 @@ _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,39}")
 _PRIVATE = "records/"                     # each PC's patient data, next to the exe
 
 
-def _check(data):
+def version_of(data):
     """Version named in the zip; ValueError when it is not a dashboard release."""
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
@@ -52,7 +52,7 @@ def _check(data):
 
 def save(directory, data, note=""):
     """Keep an uploaded release as the latest one and answer its description."""
-    version = _check(data)
+    version = version_of(data)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
     sha = hashlib.sha256(data).hexdigest()

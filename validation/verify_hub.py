@@ -851,6 +851,93 @@ class DashboardReleaseTest(ApiHarness):
         self.assertEqual(self.call("/api/dashboard")[1], before)        # the latest build is untouched
 
 
+class DashboardFeedTest(unittest.TestCase):
+    """Dashboard builds the hub takes from the latest GitHub release (a fake GitHub here)."""
+
+    def setUp(self):
+        import json
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.tmp = tempfile.TemporaryDirectory()
+        self.releases = {}                 # what /releases/latest answers
+        self.files = {}                    # download path -> bytes
+        test = self
+
+        class Fake(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_GET(self):
+                if self.path == "/repos/o/r/releases/latest":
+                    body = json.dumps(test.releases).encode()
+                elif self.path in test.files:
+                    body = test.files[self.path]
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fake)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp.cleanup()
+
+    def publish(self, release_id, version, data=None, digest=True):
+        data = data or DashboardReleaseTest.release(version)
+        name = f"dashboard-{version}.zip"
+        self.files[f"/dl/{release_id}/{name}"] = data
+        asset = {"name": name, "size": len(data), "browser_download_url": f"{self.base}/dl/{release_id}/{name}"}
+        if digest:
+            asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+        self.releases = {"id": release_id, "name": f"대시보드 {version}", "body": "알림 창 개선\n세부",
+                         "assets": [{"name": "notes.txt", "size": 1, "browser_download_url": "x"}, asset]}
+        return data
+
+    def test_takes_each_new_release_once(self):
+        import dashboard_feed
+        import dashboard_store
+        folder = Path(self.tmp.name) / "dashboard"
+        feed = dashboard_feed.GithubFeed(folder, "o/r", api=self.base, log=lambda _: None)
+        self.assertIsNone(feed.check())                                   # no release yet
+        first = self.publish(1, "7d8b3c2")
+        self.assertEqual(feed.check(), "7d8b3c2")
+        info = dashboard_store.latest(folder)
+        self.assertEqual((info["version"], info["note"]), ("7d8b3c2", "알림 창 개선"))
+        self.assertEqual(dashboard_store.latest_file(folder).read_bytes(), first)
+        self.assertIsNone(feed.check())                                   # same release: nothing to do
+        # a LAN upload stays the latest until GitHub has a new release
+        dashboard_store.save(folder, DashboardReleaseTest.release("lan1"))
+        self.assertIsNone(feed.check())
+        self.assertEqual(dashboard_store.latest(folder)["version"], "lan1")
+        self.publish(2, "8e9f001")
+        self.assertEqual(feed.check(), "8e9f001")
+        self.assertEqual(dashboard_store.latest(folder)["version"], "8e9f001")
+
+    def test_refuses_a_damaged_or_wrong_download(self):
+        import dashboard_feed
+        import dashboard_store
+        folder = Path(self.tmp.name) / "dashboard"
+        feed = dashboard_feed.GithubFeed(folder, "o/r", api=self.base, log=lambda _: None)
+        self.publish(1, "7d8b3c2")
+        self.files[next(iter(self.files))] += b"tampered"
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            feed.check()
+        self.publish(2, "7d8b3c2", data=DashboardReleaseTest.release("other"), digest=False)
+        with self.assertRaisesRegex(ValueError, "holds version other"):
+            feed.check()
+        self.publish(3, "abc", data=b"not a zip", digest=False)
+        with self.assertRaisesRegex(ValueError, "not a zip"):
+            feed.check()
+        self.assertEqual(dashboard_store.latest(folder), {})              # none of them was kept
+
+
 class WifiTest(ApiHarness):
     """Wi-Fi lists per module: database, sync on connect, trial outcome, refusals."""
 
