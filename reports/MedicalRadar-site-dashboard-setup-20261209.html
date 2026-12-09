@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MedicalRadar 현장 설치: 대시보드로 허브·모듈 설정하기</title>
+<style>
+  :root {
+    --ink: #1d2433; --muted: #5b6475; --line: #d9dee8; --soft: #f4f6fa;
+    --accent: #2f55d4; --red: #c62828; --orange: #b76e00; --green: #2e7d32; --gray: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--ink); background: #fff;
+    font: 15px/1.65 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 32px 80px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.5px; }
+  h2 {
+    font-size: 21px; margin: 52px 0 14px; padding-bottom: 8px;
+    border-bottom: 2px solid var(--ink); letter-spacing: -0.3px;
+  }
+  h3 { font-size: 16.5px; margin: 28px 0 8px; }
+  p { margin: 8px 0; }
+  .meta { color: var(--muted); font-size: 14px; }
+  .lead { font-size: 16px; margin-top: 18px; }
+  code { font: 13px/1.4 Consolas, "D2Coding", monospace; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0 8px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; white-space: nowrap; }
+  td.n { white-space: nowrap; font-weight: 700; color: #fff; text-align: center; width: 36px; }
+  td.n span { display: inline-block; width: 24px; height: 24px; line-height: 24px; border-radius: 50%; background: #d62828; font-size: 13px; }
+  .toc { background: var(--soft); border-radius: 10px; padding: 14px 22px; margin-top: 26px; columns: 2; font-size: 14.5px; }
+  .toc a { color: var(--ink); text-decoration: none; }
+  .toc a:hover { color: var(--accent); }
+  .toc ol { margin: 0; padding-left: 18px; }
+  .note { border-left: 4px solid var(--accent); background: #f2f5ff; padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 14px 0; }
+  .warn { border-left-color: var(--orange); background: #fff7ea; }
+  .btn { display: inline-block; border: 1px solid #9fb0d8; color: #2a3f8f; border-radius: 6px; padding: 0 7px; font-size: 13.5px; background: #f6f8ff; white-space: nowrap; }
+  figure { margin: 16px 0 22px; }
+  figure img { display: block; max-width: 100%; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 2px 10px rgba(20,30,60,.08); }
+  figure.small img { max-width: 520px; }
+  figcaption { color: var(--muted); font-size: 13px; margin-top: 6px; }
+  .flow { display: flex; gap: 8px; flex-wrap: wrap; margin: 18px 0 8px; }
+  .step { flex: 1 1 150px; border: 1.5px solid var(--ink); border-radius: 10px; padding: 10px 12px; font-size: 13.5px; }
+  .step b { display: block; font-size: 14.5px; }
+  .step a { color: inherit; text-decoration: none; }
+  .ok { color: var(--green); font-weight: 600; } .no { color: var(--red); font-weight: 600; }
+  ul.check { list-style: none; padding-left: 4px; }
+  ul.check li::before { content: "☐ "; font-size: 16px; }
+  footer { margin-top: 60px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
+  @media print {
+    main { padding: 0; max-width: none; } h2 { break-after: avoid; } figure, table, .note { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>현장 설치: 대시보드로 허브·모듈 설정하기</h1>
+<p class="meta">기준일 2026-12-09 · 대상: 병원 현장에서 모듈을 달고 대시보드를 맞추는 설치 담당자 · 대시보드 <code>rhc_monitor_v2</code>(jcoms_health_dash <code>921c69f</code>) 기준</p>
+<p class="lead">허브 PC를 현장 네트워크에 연결한 뒤(<a href="MedicalRadar-hub-relocation-guide-20261209.html">운영 허브 PC 이전·네트워크 연결 안내</a>), 나머지 설정은 모두 <b>대시보드 화면</b>에서 합니다. 이 문서는 그 순서를 실제 화면과 함께 설명합니다. 그림의 빨간 번호는 표의 번호와 같습니다. 그림의 병원·환자·시리얼·Wi‑Fi 이름은 예시입니다.</p>
+
+<div class="flow">
+  <div class="step"><a href="#s1"><b>① 허브 연결</b>상단 "실시간 수신"</a></div>
+  <div class="step"><a href="#s2"><b>② 병원·병상 구성</b>층·호실·침대 수</a></div>
+  <div class="step"><a href="#s3"><b>③ 모듈 Wi‑Fi</b>현장 Wi‑Fi 넣기</a></div>
+  <div class="step"><a href="#s4"><b>④ 모듈 허브 주소</b>허브 IP가 바뀐 경우만</a></div>
+  <div class="step"><a href="#s5"><b>⑤ 병상별 설치·학습</b>모듈 배정, 빈방 학습</a></div>
+  <div class="step"><a href="#s6"><b>⑥ 환자 등록</b>마지막</a></div>
+</div>
+
+<nav class="toc"><ol>
+  <li><a href="#s0">시작 전에</a></li>
+  <li><a href="#s1">허브 연결 확인</a></li>
+  <li><a href="#s2">병원 이름·기준값·병상 구성</a></li>
+  <li><a href="#s3">모듈 Wi‑Fi</a></li>
+  <li><a href="#s4">모듈 허브 주소 (허브 IP가 바뀐 경우)</a></li>
+  <li><a href="#s5">병상별 설치와 빈방 학습</a></li>
+  <li><a href="#s6">환자 등록</a></li>
+  <li><a href="#s7">완료 체크리스트</a></li>
+  <li><a href="#s8">문제 해결</a></li>
+</ol></nav>
+
+<h2 id="s0">0. 시작 전에</h2>
+<table>
+  <tr><th>항목</th><th>확인</th></tr>
+  <tr><td>허브 PC</td><td>현장 네트워크에 연결, 고정 IP(가능하면 <code>192.168.0.10</code>), 로그인 상태, 절전 "안 함". 작업 표시줄에 "MedicalRadar hub" 창이 떠 있어야 합니다.</td></tr>
+  <tr><td>현장 Wi‑Fi</td><td>모듈이 쓸 Wi‑Fi 이름(SSID)과 암호. 2.4 GHz여야 합니다. 허브 PC와 같은 대역이면 가장 간단합니다.</td></tr>
+  <tr><td>모듈</td><td>천장에 달고 전원을 넣습니다. 모듈은 저장된 Wi‑Fi를 순서대로 시도하므로, 사무실에서 미리 현장 Wi‑Fi를 넣어 왔다면 전원만 넣으면 됩니다.</td></tr>
+  <tr><td>병상 목록</td><td>층별 호실과 침대 수, 침대별로 달 모듈 시리얼(모듈 스티커의 <code>HRS-…</code>).</td></tr>
+</table>
+<div class="note">대시보드는 <b>허브 PC 안의 대시보드</b>로 작업하는 것이 가장 쉽습니다. 다른 PC의 대시보드는 허브에서 그 PC IP를 허용해야 붙습니다(이전 안내 4장).</div>
+
+<h2 id="s1">1. 허브 연결 확인</h2>
+<p>대시보드를 켜고 오른쪽 위를 봅니다.</p>
+<table>
+  <tr><th>표시</th><th>뜻</th></tr>
+  <tr><td><img src="site-setup-img/live.jpg" alt="실시간 수신" height="30"></td><td class="ok">허브와 연결됨. 2장으로 넘어갑니다.</td></tr>
+  <tr><td><img src="site-setup-img/disc.jpg" alt="허브 연결 끊김" height="30"></td><td class="no">허브에 닿지 않음. 아래 허브 주소를 확인합니다.</td></tr>
+</table>
+<figure><img src="site-setup-img/12b.jpg" alt="전체 설정 아래쪽: 실시간 레이더 데이터와 대시보드 허브 URL"><figcaption>그림 1. 전체 설정(아래로 스크롤) → 실시간 레이더 데이터와 대시보드 허브 URL</figcaption></figure>
+<table>
+  <tr><th></th><th>할 일</th></tr>
+  <tr><td class="n"><span>1</span></td><td><b>실시간 레이더 데이터</b>가 켜져 있어야 합니다. 꺼져 있으면 예시 데이터만 보입니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>대시보드 허브 URL</b>: 허브 PC 안의 대시보드는 <code>http://127.0.0.1:8770</code>, 다른 PC의 대시보드는 <code>http://&lt;허브 PC IP&gt;:8770</code>(예: <code>http://192.168.0.10:8770</code>). 그림의 주소는 예시입니다.</td></tr>
+  <tr><td class="n"><span>3</span></td><td><span class="btn">설정 저장</span>을 누르고 상단이 "실시간 수신"으로 바뀌는지 봅니다.</td></tr>
+</table>
+<p>전체 설정은 상단 오른쪽 <span class="btn">전체 설정</span>(톱니)으로 엽니다. 여기서 바꾸는 허브 URL은 <b>이 대시보드가</b> 허브에 붙는 주소이고, 모듈이 붙는 주소(4장)와는 다릅니다.</p>
+
+<h2 id="s2">2. 병원 이름·기준값·병상 구성</h2>
+<figure><img src="site-setup-img/12a.jpg" alt="전체 설정: 병원 이름과 심박·호흡 범위"><figcaption>그림 2. 전체 설정 → 심박·호흡 범위 탭</figcaption></figure>
+<table>
+  <tr><th></th><th>할 일</th></tr>
+  <tr><td class="n"><span>1</span></td><td>위쪽 <b>모듈 Wi‑Fi</b>와 <b>모듈 허브 주소</b>는 3·4장에서 씁니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>병원 이름</b>: 대시보드 상단 파란 띠에 나옵니다.</td></tr>
+  <tr><td class="n"><span>3</span></td><td>심박·호흡 기준값은 병원과 정한 값이 있을 때만 바꿉니다. 바꾸지 않으면 기본값을 씁니다. 끝나면 <span class="btn">설정 저장</span>.</td></tr>
+</table>
+<figure><img src="site-setup-img/12c.jpg" alt="전체 설정: 층별 호실·침대"><figcaption>그림 3. 전체 설정 → 층별 호실·침대 탭</figcaption></figure>
+<p>층을 고르고 <b>호실 수</b>를 넣은 뒤, 호실마다 <b>침대 수</b>를 넣습니다. 모든 호실이 같으면 <b>호실당 침대 수</b>에 넣고 <span class="btn">이 층에 일괄 적용</span>을 누릅니다. 개수를 줄이면 뒤 번호부터 없어지니, 환자가 배정된 침대가 사라지지 않는지 확인하고 줄입니다. 저장하면 메인 화면에 그 층의 병상 카드가 생깁니다.</p>
+
+<h2 id="s3">3. 모듈 Wi‑Fi</h2>
+<p>모듈은 Wi‑Fi를 <b>최대 3개</b> 저장하고 1순위부터 차례로 시도합니다. 새 Wi‑Fi 목록은 <b>모듈이 지금 허브에 붙어 있을 때만</b> 보낼 수 있습니다. 그래서 현장 Wi‑Fi는 보통 사무실에서 미리 넣어 옵니다(이전 안내 3장). 현장에서는 이미 붙은 모듈의 목록을 정리하거나, 예비 Wi‑Fi를 추가할 때 씁니다.</p>
+
+<h3>3-1. 모든 모듈 상태 한 번에 보기</h3>
+<figure><img src="site-setup-img/13.jpg" alt="전체 설정 → 모듈 Wi‑Fi"><figcaption>그림 4. 전체 설정 → 모듈 Wi‑Fi</figcaption></figure>
+<table>
+  <tr><th></th><th>보는 곳</th></tr>
+  <tr><td class="n"><span>1</span></td><td><b>현재 Wi‑Fi</b>: 모듈이 지금 붙은 Wi‑Fi. "오프라인"이면 허브에 안 붙어 있습니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>신호</b>: −70 dBm보다 약하면(숫자가 더 크면, 예: −78) 끊길 수 있습니다. 공유기 위치를 옮기거나 중계기를 둡니다.</td></tr>
+  <tr><td class="n"><span>3</span></td><td><b>목록 상태</b>: <span class="ok">적용됨</span>은 보낸 목록을 모듈이 받아 썼다는 뜻, <b>대기</b>는 모듈이 꺼져 있어 다음 접속 때 보낸다는 뜻입니다. 여러 모듈을 체크하면 같은 목록을 한꺼번에 보낼 수 있습니다.</td></tr>
+</table>
+
+<h3>3-2. 한 모듈의 Wi‑Fi 목록 바꾸기</h3>
+<p>병상 카드의 톱니 → <b>배경 학습</b> 탭 → 모듈 연결 칸의 <b>Wi‑Fi 설정</b>을 누릅니다(5장 그림 9의 1번 아래).</p>
+<figure><img src="site-setup-img/10.jpg" alt="Wi‑Fi 설정 (한 모듈)"><figcaption>그림 5. Wi‑Fi 설정</figcaption></figure>
+<table>
+  <tr><th></th><th>할 일</th></tr>
+  <tr><td class="n"><span>1</span></td><td><b>1순위</b>: 현장에서 쓸 Wi‑Fi. SSID와 암호를 넣습니다. 이미 저장된 Wi‑Fi는 암호를 비워 두면 기존 암호를 그대로 씁니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>2순위</b>: 예비 Wi‑Fi(예: 다른 층 공유기). 1순위에 못 붙으면 20초 뒤 다음 순위로 넘어갑니다. ↑↓로 순서를 바꾸고 휴지통으로 지웁니다.</td></tr>
+  <tr><td class="n"><span>3</span></td><td><b>Wi‑Fi 추가</b>: 3개까지.</td></tr>
+  <tr><td class="n"><span>4</span></td><td><b>주변 Wi‑Fi 검색</b>: 모듈 자리에서 보이는 Wi‑Fi와 신호를 보여 줍니다. 눌러서 목록에 넣을 수 있습니다. 검색 중에도 측정은 계속됩니다.</td></tr>
+  <tr><td class="n"><span>5</span></td><td><span class="btn">저장</span>: 모듈로 보냅니다. 모듈은 다시 시작해 새 목록으로 붙고, <b>120초 안에 허브에 다시 붙지 못하면 예전 목록으로 되돌아갑니다</b>. 그래서 암호를 잘못 넣어도 모듈을 잃지 않습니다.</td></tr>
+</table>
+<figure><img src="site-setup-img/11.jpg" alt="주변 Wi‑Fi 검색 결과"><figcaption>그림 6. 주변 Wi‑Fi 검색 결과: 신호 세기와 보안, 이미 목록에 있는지 표시</figcaption></figure>
+<div class="note warn"><b>지금 붙어 있는 Wi‑Fi를 지우지 마세요.</b> 새 Wi‑Fi가 실제로 되는지 확인되기 전에는 기존 Wi‑Fi를 2순위로 남겨 두는 것이 안전합니다. 확인이 끝나면 나중에 지워도 됩니다.</div>
+
+<h2 id="s4">4. 모듈 허브 주소 (허브 IP가 바뀐 경우)</h2>
+<p>허브 PC IP를 그대로(예: <code>192.168.0.10</code>) 쓰면 <b>이 장은 건너뜁니다</b>. 허브 PC를 새 IP로 옮겨야 할 때만 씁니다.</p>
+<figure><img src="site-setup-img/14.jpg" alt="전체 설정 → 모듈 허브 주소"><figcaption>그림 7. 전체 설정 → 모듈 허브 주소</figcaption></figure>
+<table>
+  <tr><th></th><th>할 일</th></tr>
+  <tr><td class="n"><span>1</span></td><td>옮길 모듈을 체크합니다. <b>현재 허브</b> 열에서 모듈이 지금 쓰는 주소를 봅니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>새 모듈 허브 주소</b>: 새 허브 PC의 IPv4와 포트(기본 <code>55011</code>).</td></tr>
+  <tr><td class="n"><span>3</span></td><td><span class="btn">변경 보내기</span> → 확인창에서 대상과 주소를 한 번 더 보고 확정합니다.</td></tr>
+</table>
+<div class="note warn"><b>새 허브를 먼저 켜 두고</b> 보내야 합니다. 모듈은 다시 시작 후 120초 동안 새 허브에 붙어 보고, 실패하면 원래 허브로 돌아옵니다. 즉 아직 없는 주소를 미리 넣어 둘 수는 없습니다. 그 경우는 이전 안내 6장(USB로 다시 넣기)을 따릅니다.</div>
+<figure><img src="site-setup-img/14b.jpg" alt="꺼져 있는 모듈의 대기 변경"><figcaption>그림 8. 꺼져 있는 모듈은 "대기"로 남고 다음 접속 때 적용됩니다. 대기 변경 칸에서 취소할 수 있습니다.</figcaption></figure>
+
+<h2 id="s5">5. 병상별 설치와 빈방 학습</h2>
+<p>메인 화면에서 설치할 <b>병상 카드의 톱니</b>를 누르고 <b>배경 학습</b> 탭으로 갑니다. 침대마다 한 번씩 합니다.</p>
+<figure><img src="site-setup-img/07a.jpg" alt="호실 설정 → 배경 학습"><figcaption>그림 9. 호실 설정 → 배경 학습</figcaption></figure>
+<table>
+  <tr><th></th><th>할 일</th></tr>
+  <tr><td class="n"><span>1</span></td><td><b>설치할 모듈</b>: 이 침대 위에 단 모듈의 시리얼을 고릅니다. 허브에 붙은 모듈만 목록에 나옵니다. 아래에 그 모듈의 Wi‑Fi와 신호, <b>Wi‑Fi 설정</b> 링크(3-2)가 보입니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>설치 높이</b>: 바닥에서 레이더까지 높이(cm). 줄자로 잰 값을 넣습니다.</td></tr>
+  <tr><td class="n"><span>3</span></td><td><span class="btn">설치 저장</span>: 모듈 배정과 높이를 저장합니다. 이 순간부터 카드에 측정값이 나옵니다.</td></tr>
+  <tr><td class="n"><span>4</span></td><td><b>침대 배치</b>: 가운데 점(레이더 바로 아래)을 기준으로 침대 사각형을 끌어 실제 위치에 맞춥니다. 모서리를 끌면 크기가 바뀝니다.</td></tr>
+  <tr><td class="n"><span>5</span></td><td><b>감지 구역</b>: 여유 폭(점선, 침대 바깥으로 넓힐 거리)과 침대 높이(매트리스 윗면 높이). 보통 기본값 그대로 둡니다.</td></tr>
+  <tr><td class="n"><span>6</span></td><td><span class="btn">빈방 학습 시작</span>: 아래 5-2.</td></tr>
+</table>
+
+<h3>5-1. 같은 침대가 많을 때: 프리셋</h3>
+<figure class="small"><img src="site-setup-img/07b.jpg" alt="설치·배치 프리셋"><figcaption>그림 10. 침대 배치 위 <span class="btn">프리셋</span>: 한 병상에서 맞춘 천장 높이와 침대 배치를 저장해 두고 다른 병상에서 불러옵니다.</figcaption></figure>
+
+<h3>5-2. 빈방 학습</h3>
+<p>방의 고정된 물체(침대 틀, 가구, 벽)를 레이더가 배경으로 기억하게 하는 단계입니다. <b>설치 후 반드시 한 번</b> 하고, 침대나 큰 가구를 옮겼을 때도 다시 합니다.</p>
+<ol>
+  <li>환자와 보호자가 <b>방 밖으로</b> 나가 있게 합니다. 커튼·선풍기 등 움직이는 것은 멈춥니다.</li>
+  <li><span class="btn">빈방 학습 시작</span>을 누르고 <b>8초 안에</b> 감지 구역 밖으로 나옵니다(방 밖이 가장 좋습니다).</li>
+  <li>대시보드가 1/3 준비 → 2/3 기록(10초) → 3/3 학습·적용 순서로 진행합니다. 기록 중에 누가 들어오면 다시 합니다.</li>
+  <li>"배경 학습 완료"가 뜨면 끝입니다. 다른 침대로 넘어갑니다.</li>
+</ol>
+<figure><img src="site-setup-img/08.jpg" alt="빈방 학습 진행 중"><figcaption>그림 11. 빈방 학습 진행 중: 남은 시간과 진행 막대</figcaption></figure>
+<figure><img src="site-setup-img/09.jpg" alt="빈방 학습 완료"><figcaption>그림 12. 빈방 학습 완료: 새 배경 프로필이 모듈에 적용되고 바닥 기준값이 바뀐 것을 보여 줍니다.</figcaption></figure>
+<div class="note">학습 중에도 다른 병상은 정상으로 측정됩니다. 실패하면 화면의 오류 문구를 그대로 사진으로 남겨 주세요. 허브 로그와 맞춰 볼 수 있습니다.</div>
+
+<h2 id="s6">6. 환자 등록</h2>
+<figure><img src="site-setup-img/06.jpg" alt="호실 설정 → 사용자 설정"><figcaption>그림 13. 호실 설정 → 사용자 설정</figcaption></figure>
+<p>같은 톱니 창의 <b>사용자 설정</b> 탭에서 환자 이름(필수), 등록번호, 나이·성별·혈액형, 주요 질환과 특이사항을 넣고 <span class="btn">환자 정보 저장</span>을 누릅니다. 환자 이름이나 등록번호를 바꾸면 그 시각부터 측정 기록이 새 환자로 쌓입니다. 퇴원 시에는 <b>환자 배정 해제</b>를 누릅니다.</p>
+<div class="note warn">설치 시험 중에는 실제 환자 정보를 넣지 말고, 시험이 끝난 뒤 병원 담당자가 등록하게 합니다.</div>
+
+<h2 id="s7">7. 완료 체크리스트</h2>
+<ul class="check">
+  <li>상단에 "실시간 수신"이 보인다 (허브 PC와 다른 대시보드 PC 모두)</li>
+  <li>전체 설정 → 모듈 Wi‑Fi에서 모든 모듈이 현장 Wi‑Fi, 신호 −70 dBm 이내, "적용됨"</li>
+  <li>허브 IP를 바꿨다면 모듈 허브 주소에서 모든 모듈이 새 주소로 "연결됨"</li>
+  <li>모든 병상 카드에 모듈이 배정되어 있고, 사람이 누우면 재실·심박·호흡이 나온다</li>
+  <li>모든 병상에서 빈방 학습 완료</li>
+  <li>사람이 침대를 떠나면 카드가 "부재"로 바뀐다</li>
+  <li>허브 PC 절전 "안 함", 다시 시작 후 자동 로그인·허브 자동 실행 확인</li>
+</ul>
+
+<h2 id="s8">8. 문제 해결</h2>
+<table>
+  <tr><th>증상</th><th>먼저 볼 곳</th><th>조치</th></tr>
+  <tr><td>상단 "허브 연결 끊김"</td><td>허브 PC의 "MedicalRadar hub" 창, 1장의 허브 URL</td><td>허브 PC 로그인·허브 실행 확인. 다른 PC면 허브 URL과 허브의 허용 IP(이전 안내 4장)</td></tr>
+  <tr><td>"설치할 모듈" 목록에 모듈이 없음</td><td>모듈 Wi‑Fi 목록에 그 시리얼이 "오프라인"인지</td><td>모듈 전원, Wi‑Fi 이름·암호, 허브 주소. 현장 Wi‑Fi를 미리 넣지 않았다면 USB로 다시 넣습니다(이전 안내 6장)</td></tr>
+  <tr><td>Wi‑Fi를 바꿨는데 예전 Wi‑Fi로 돌아감</td><td>3-2의 5번(120초 되돌림)</td><td>새 Wi‑Fi 암호·2.4 GHz 여부, 새 Wi‑Fi에서 허브 PC로 갈 수 있는지(같은 대역, 방화벽 55011)</td></tr>
+  <tr><td>카드가 계속 "측정 대기"</td><td>모듈 배정, 신호 세기</td><td>설치 저장 여부 확인, 신호가 약하면 공유기 위치 조정</td></tr>
+  <tr><td>사람이 없는데 "재실" / 누워 있는데 "부재"</td><td>빈방 학습을 했는지, 침대 배치가 실제와 맞는지</td><td>침대 배치를 고치고 빈방 학습을 다시 합니다. 그래도 반복되면 시각을 적어 알려 주세요(허브 녹화로 분석)</td></tr>
+  <tr><td>빈방 학습 실패</td><td>화면 오류 문구</td><td>사람이 나간 상태로 다시 시도. 같은 오류가 반복되면 사진과 시각을 전달</td></tr>
+</table>
+
+<footer>MedicalRadar · 현장 설치 안내 · 2026-12-09 · 함께 볼 문서: <a href="MedicalRadar-hub-relocation-guide-20261209.html">운영 허브 PC 이전·네트워크 연결 안내</a>, <a href="JCOMS-dashboard-user-manual-20261208.html">대시보드 사용설명서</a>, <a href="MedicalRadar-site-network-guide-20261208.html">현장 네트워크 안내</a></footer>
+</main>
+</body>
+</html>
