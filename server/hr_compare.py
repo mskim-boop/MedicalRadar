@@ -1,11 +1,13 @@
 """HRS vs Garmin heart-rate comparison GUI (live).
 
-HRS:    the 1 Hz SUM1 heart value (the same number the dashboard and CSV show),
-        read from the Wi-Fi gateway (socket://127.0.0.1:55012) or a USB port.
+HRS:    the hub's 1 Hz heart value (the same number the dashboard and CSV show), read from the
+        hub API (default http://192.168.0.10:8770, GET /api/live; this PC must be in the hub's
+        --api-allow), or the SUM1 line of a local gateway (socket://127.0.0.1:55012) or a USB port.
 Garmin: standard BLE Heart Rate service (0x180D / 0x2A37), e.g. HRM 200 or a
         watch with "Broadcast Heart Rate" turned on.
 
-  python -B server/hr_compare.py [--hrs socket://127.0.0.1:55012] [--garmin HRM] [--http-port 8766]
+  python -B server/hr_compare.py [--hrs http://192.168.0.10:8770] [--serial HRS-2026-0001] [--garmin HRM]
+                                 [--http-port 8766]
 
 Open http://127.0.0.1:8766/ . Each second is logged to
 MedicalRadar_backups/hr_compare_<YYYYMMDD_HHMMSS>.csv.
@@ -135,6 +137,33 @@ def stats(pairs):
             "acc_min": min(accuracy(a, b) or 0 for a, b in pairs),
             "good": round(100 * sum((accuracy(a, b) or 0) >= GOOD for a, b in pairs) / n, 1),
             "r": None if r is None else round(r, 3)}
+
+
+def api_reader(state, base, serial):
+    """Poll the hub's /api/live twice a second; a new ts is a new 1 Hz value."""
+    import urllib.request
+    url, last = base.rstrip("/") + "/api/live", None
+    while True:
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                rows = json.loads(response.read())
+            wanted = (lambda r: r.get("serial") == serial) if serial else (lambda r: r.get("online"))
+            row = next((r for r in rows if wanted(r)), None)
+            if row is None:
+                state.hrs_status = f"모듈 없음 ({serial or '연결된 모듈 없음'})"
+            elif not row.get("online"):
+                state.hrs_status = f"모듈 오프라인 ({row['serial']})"
+            else:
+                state.hrs_status = f"수신 중 ({row['serial']} · {row.get('label') or '미배정'})"
+                if row.get("ts") != last:
+                    last = row.get("ts")
+                    heart = row.get("heart")
+                    with state.lock:
+                        state.hrs = (None if heart is None else float(heart), row.get("presence") or "-",
+                                     time.monotonic())
+        except Exception as error:  # noqa: BLE001 - keep polling until the hub answers again
+            state.hrs_status = f"허브 연결 실패 ({error})"
+        time.sleep(.5)
 
 
 def hrs_reader(state, port):
@@ -355,14 +384,19 @@ def serve(state, port):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--hrs", default="socket://127.0.0.1:55012", help="gateway URL or USB port (COM3)")
+    parser.add_argument("--hrs", default="http://192.168.0.10:8770",
+                        help="hub API URL (http://...), local gateway URL (socket://...) or USB port (COM3)")
+    parser.add_argument("--serial", default="", help="module serial with --hrs http://... (default: first online)")
     parser.add_argument("--garmin", default="", help="part of the BLE device name, e.g. HRM or Forerunner")
     parser.add_argument("--garmin-address", default="", help="BLE MAC address, skips name matching")
     parser.add_argument("--http-port", type=int, default=8766)
     args = parser.parse_args(argv)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     state = State(OUT_DIR / f"hr_compare_{datetime.now():%Y%m%d_%H%M%S}.csv")
-    threading.Thread(target=hrs_reader, args=(state, args.hrs), daemon=True).start()
+    if args.hrs.startswith(("http://", "https://")):
+        threading.Thread(target=api_reader, args=(state, args.hrs, args.serial), daemon=True).start()
+    else:
+        threading.Thread(target=hrs_reader, args=(state, args.hrs), daemon=True).start()
     threading.Thread(target=lambda: asyncio.run(garmin_loop(state, args.garmin, args.garmin_address)),
                      daemon=True).start()
     threading.Thread(target=serve, args=(state, args.http_port), daemon=True).start()
