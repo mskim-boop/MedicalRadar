@@ -40,6 +40,8 @@ POST /api/hub-address {"serials": [...], "address": "192.168.0.20", "port": 5501
 POST /api/wifi/scan  {"serial": "..."}   networks the module sees: [{ssid, rssi, channel, secured}] strongest first
 GET  /api/record?serial=               raw frames kept on the hub PC (hub_record.py): [{serial, hour, bytes, kept,
                                        reasons}] newest first
+GET  /api/record/file?serial=&hour=YYYYmmdd_HH&name=uart.bin   one file of a recorded hour (octet-stream; a file
+                                       still being written is sent as far as it is now)
 POST /api/record/mark {"serial": "...", "note": "lying still"}   keep this hour and the one before for a staged
                       trial; the note goes to keep.txt and the events (kind record_mark)
 
@@ -52,6 +54,7 @@ Times are local "YYYY-MM-DD HH:MM:SS".
 import contextlib
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -219,6 +222,21 @@ class Api:
             end += " 23:59:59"
         limit = int((query.get("limit") or [HISTORY_LIMIT])[0])
         return start, end, max(1, min(limit, HISTORY_LIMIT))
+
+    def record_file(self, query):
+        """A file of a recorded hour (GET /api/record/file), for copying a recording to another PC."""
+        recorder = self.hub.recorder
+        if recorder is None:
+            raise LookupError("raw recording is off (hub --raw-hours 0)")
+        serial, hour, name = ((query.get(k) or [""])[0] for k in ("serial", "hour", "name"))
+        if (not re.fullmatch(r"[A-Za-z0-9-]{1,40}", serial) or not re.fullmatch(r"\d{8}_\d{2}", hour)
+                or not re.fullmatch(r"uart\.bin|frames\.csv|engine\.csv|keep\.txt|profile-[0-9a-f]{16}\.hrp2", name)):
+            raise ValueError("serial, hour (YYYYmmdd_HH) and name (uart.bin, frames.csv, engine.csv, keep.txt, "
+                             "profile-<sha16>.hrp2) are needed")
+        path = recorder.root / serial / hour / name
+        if not path.is_file():
+            raise LookupError(f"no {name} in {serial}/{hour}")
+        return path
 
     def get(self, path, query):
         if path == "/api/health":
@@ -476,6 +494,27 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
             if not self.permitted():
                 return
             url = urlparse(self.path)
+            if url.path == "/api/record/file":
+                try:
+                    path = api.record_file(parse_qs(url.query))
+                except LookupError as error:
+                    self.send(404, {"error": str(error)})
+                    return
+                except ValueError as error:
+                    self.send(400, {"error": str(error)})
+                    return
+                with path.open("rb") as stream:
+                    size = os.fstat(stream.fileno()).st_size     # a live file keeps growing: send what is there now
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(size))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    left = size
+                    while left and (chunk := stream.read(min(left, 1 << 20))):
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+                return
             self.handle_call(lambda: api.get(url.path, parse_qs(url.query)))
 
         def do_POST(self):
