@@ -771,6 +771,86 @@ class WifiFakeModule(threading.Thread):
         return "end"
 
 
+class DashboardReleaseTest(ApiHarness):
+    """Dashboard builds uploaded by the development PC and fetched by every dashboard PC."""
+
+    @staticmethod
+    def release(version="abc1234", extra=(), exe=True):
+        import io
+        import zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            if exe:
+                z.writestr("rhc_monitor_v2.exe", b"MZ" + secrets.token_bytes(2000))
+            z.writestr("data/app.so", secrets.token_bytes(5000))
+            if version is not None:
+                z.writestr("version.txt", version + "\r\n")
+            for name in extra:
+                z.writestr(name, b"x")
+        return buf.getvalue()
+
+    def upload(self, data, action="dashboard", note="개발 PC"):
+        import json
+        import urllib.parse
+        import urllib.request
+        req = urllib.request.Request(f"http://127.0.0.1:{self.api_port}/api/dashboard", data=data)
+        req.add_header("Content-Type", "application/octet-stream")
+        req.add_header("X-Note", urllib.parse.quote(note))
+        if action:
+            req.add_header("X-MedicalRadar-Action", action)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def download(self):
+        import urllib.request
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.api_port}/api/dashboard/file", timeout=10) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, e.read()
+
+    def test_upload_then_fetch_latest(self):
+        import shutil
+        shutil.rmtree(Path(self.tmp.name) / "dashboard", ignore_errors=True)
+        self.assertEqual(self.call("/api/dashboard"), (200, {}))
+        self.assertEqual(self.download()[0], 404)
+        first = self.release("e6da388")
+        code, body = self.upload(first)
+        self.assertEqual(code, 200, body)
+        self.assertEqual((body["version"], body["size"], body["sha256"], body["note"]),
+                         ("e6da388", len(first), hashlib.sha256(first).hexdigest(), "개발 PC"))
+        code, info = self.call("/api/dashboard")
+        self.assertEqual((code, info["version"], info["sha256"]), (200, "e6da388", body["sha256"]))
+        self.assertEqual(self.download(), (200, first))
+        # newer builds replace it as the latest; only the newest three zips stay on the hub
+        for n in range(4):
+            time.sleep(.02)
+            newest = self.release(f"build{n}")
+            self.assertEqual(self.upload(newest)[0], 200)
+        self.assertEqual(self.call("/api/dashboard")[1]["version"], "build3")
+        self.assertEqual(self.download(), (200, newest))
+        self.assertEqual(len(list((Path(self.tmp.name) / "dashboard").glob("dashboard-*.zip"))), 3)
+
+    def test_refuses_what_is_not_a_release(self):
+        before = self.call("/api/dashboard")[1]
+        for data, why in [(b"not a zip", "not a zip"),
+                          (self.release(exe=False), "rhc_monitor_v2.exe missing"),
+                          (self.release(version=None), "version.txt missing"),
+                          (self.release("bad version!"), "bad version"),
+                          (self.release(extra=["../evil.dll"]), "unsafe path"),
+                          (self.release(extra=["records/DATA/patient info.xlsx"]), "patient data")]:
+            code, body = self.upload(data)
+            self.assertEqual(code, 400, why)
+            self.assertIn(why, body["error"])
+        self.assertEqual(self.upload(self.release(), action=None)[0], 403)
+        self.assertEqual(self.call("/api/dashboard")[1], before)        # the latest build is untouched
+
+
 class WifiTest(ApiHarness):
     """Wi-Fi lists per module: database, sync on connect, trial outcome, refusals."""
 

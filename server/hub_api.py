@@ -23,6 +23,10 @@ GET  /api/ota/all                      progress / result of the last hospital-wi
 POST /api/firmware   raw .bin body (Content-Type: application/octet-stream, X-File-Name: name.bin)
                       keeps the image on the hub PC and answers {"path", "sha256", "size"} for /api/ota*,
                       so a dashboard on another PC can update modules with a file of its own PC
+POST /api/dashboard  raw release zip (application/octet-stream, X-MedicalRadar-Action: dashboard, X-Note: text)
+                      keeps it as the latest dashboard build (dashboard_store.py); answers its description
+GET  /api/dashboard                    latest dashboard build {"version", "sha256", "size", "uploaded", "note"} or {}
+GET  /api/dashboard/file               the latest build's zip, for dashboards that update themselves
 POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4, "right": 0.4, "front": -1,
                       "back": 1, "margin": 0.8, "bed_height": 0.3}}   empty-room learning (hub_learn.py);
                       geometry in metres, omitted values from the current profile
@@ -61,8 +65,9 @@ import time
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
+import dashboard_store
 from hub_learn import GEOMETRY, geometry_of
 from hub_wifi import check_hub_address, check_networks, merge_passwords, module_view, new_id, probe, public
 from hub_ota import SLOT_BYTES, check_image
@@ -132,6 +137,7 @@ class Api:
     def __init__(self, hub, store):
         self.hub, self.store = hub, store
         self.firmware_dir = Path(store.path).parent / "firmware"   # uploaded images (POST /api/firmware)
+        self.dashboard_dir = Path(store.path).parent / "dashboard"  # dashboard builds (POST /api/dashboard)
 
     def connected(self):
         with self.hub.lock:
@@ -494,9 +500,13 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
             if not self.permitted():
                 return
             url = urlparse(self.path)
-            if url.path == "/api/record/file":
+            if url.path == "/api/dashboard":
+                self.send(200, dashboard_store.latest(api.dashboard_dir))
+                return
+            if url.path in ("/api/record/file", "/api/dashboard/file"):
                 try:
-                    path = api.record_file(parse_qs(url.query))
+                    path = (dashboard_store.latest_file(api.dashboard_dir) if url.path == "/api/dashboard/file"
+                            else api.record_file(parse_qs(url.query)))
                 except LookupError as error:
                     self.send(404, {"error": str(error)})
                     return
@@ -521,7 +531,7 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
             url = urlparse(self.path)
             action = url.path.rsplit("/", 1)[-1]
             length = int(self.headers.get("Content-Length", 0) or 0)
-            limit = SLOT_BYTES if url.path == "/api/firmware" else 4096
+            limit = {"/api/firmware": SLOT_BYTES, "/api/dashboard": dashboard_store.LIMIT}.get(url.path, 4096)
             if length > limit:
                 self.send(413, {"error": f"body larger than {limit} bytes"})
                 self.close_connection = True
@@ -529,6 +539,14 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
             # read the body first: answering with unread data makes Windows reset the connection
             body = self.rfile.read(length)
             if not self.permitted():
+                return
+            if url.path == "/api/dashboard":
+                if (self.headers.get("X-MedicalRadar-Action") != "dashboard" or
+                        not self.headers.get("Content-Type", "").startswith("application/octet-stream")):
+                    self.send(403, {"error": "missing X-MedicalRadar-Action or octet-stream content type"})
+                    return
+                note = unquote(self.headers.get("X-Note", ""))
+                self.handle_call(lambda: dashboard_store.save(api.dashboard_dir, body, note))
                 return
             if url.path == "/api/firmware":
                 if (self.headers.get("X-MedicalRadar-Action") != "firmware" or
