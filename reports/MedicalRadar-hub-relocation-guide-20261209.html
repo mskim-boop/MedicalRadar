@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MedicalRadar 운영 허브 PC 이전·네트워크 연결 안내</title>
+<style>
+  :root {
+    --ink: #1d2433; --muted: #5b6475; --line: #d9dee8; --soft: #f4f6fa;
+    --accent: #2f55d4; --red: #c62828; --orange: #b76e00; --green: #2e7d32; --gray: #6b7280;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--ink); background: #fff;
+    font: 15px/1.65 "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Noto Sans KR", sans-serif;
+  }
+  main { max-width: 980px; margin: 0 auto; padding: 48px 32px 80px; }
+  h1 { font-size: 30px; margin: 0 0 6px; letter-spacing: -0.5px; }
+  h2 {
+    font-size: 21px; margin: 52px 0 14px; padding-bottom: 8px;
+    border-bottom: 2px solid var(--ink); letter-spacing: -0.3px;
+  }
+  h3 { font-size: 16.5px; margin: 28px 0 8px; }
+  p { margin: 8px 0; }
+  .meta { color: var(--muted); font-size: 14px; }
+  .lead { font-size: 16px; margin-top: 18px; }
+  code { font: 13px/1.4 Consolas, "D2Coding", monospace; background: var(--soft); padding: 1px 5px; border-radius: 4px; }
+  pre { background: var(--soft); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; overflow-x: auto; }
+  pre code { background: none; padding: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 12px 0 8px; font-size: 14px; }
+  th, td { border: 1px solid var(--line); padding: 8px 10px; text-align: left; vertical-align: top; }
+  th { background: var(--soft); font-weight: 600; white-space: nowrap; }
+  td.id { white-space: nowrap; font-weight: 600; color: var(--accent); }
+  .toc { background: var(--soft); border-radius: 10px; padding: 14px 22px; margin-top: 26px; columns: 2; font-size: 14.5px; }
+  .toc a { color: var(--ink); text-decoration: none; }
+  .toc a:hover { color: var(--accent); }
+  .toc ol { margin: 0; padding-left: 18px; }
+  .note { border-left: 4px solid var(--accent); background: #f2f5ff; padding: 10px 14px; border-radius: 0 8px 8px 0; margin: 14px 0; }
+  .warn { border-left-color: var(--orange); background: #fff7ea; }
+  .flow { display: flex; align-items: stretch; gap: 0; margin: 18px 0 8px; flex-wrap: wrap; }
+  .node { flex: 1 1 160px; border: 1.5px solid var(--ink); border-radius: 10px; padding: 12px 12px; background: #fff; font-size: 13.5px; }
+  .node b { display: block; font-size: 14.5px; margin-bottom: 4px; }
+  .arrow { flex: 0 0 64px; display: flex; flex-direction: column; justify-content: center; align-items: center; color: var(--muted); font-size: 11.5px; text-align: center; }
+  .arrow::before { content: "→"; font-size: 22px; color: var(--ink); line-height: 1; }
+  .pill { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; color: #fff; }
+  .p-red { background: var(--red); } .p-orange { background: var(--orange); } .p-green { background: var(--green); } .p-gray { background: var(--gray); }
+  .ok { color: var(--green); font-weight: 600; } .no { color: var(--red); font-weight: 600; } .tbd { color: var(--orange); font-weight: 600; }
+  footer { margin-top: 60px; color: var(--muted); font-size: 13px; border-top: 1px solid var(--line); padding-top: 12px; }
+  @media print {
+    main { padding: 0; max-width: none; } h2 { break-after: avoid; } table, .flow, .note { break-inside: avoid; }
+    .toc { columns: 2; }
+  }
+</style>
+</head>
+<body>
+<main>
+
+<h1>운영 허브 PC 이전·네트워크 연결 안내</h1>
+<p class="meta">기준일 2026-12-09 · 대상: 허브 PC를 옮기는 설치 담당자, 이전할 곳의 전산 담당자 · 허브 서버 패키지 <code>MedicalRadarHub</code>(master <code>358fa02</code>) 기준</p>
+<p class="lead">지금 허브 PC(192.168.0.10)에는 허브 서버, 대시보드, 측정 DB가 모두 들어 있어서 PC를 그대로 들고 가면 됩니다. 문제는 <b>네트워크</b>입니다. 모듈은 접속할 <b>Wi‑Fi 목록</b>과 <b>허브 주소</b>(192.168.0.10:55011)를 내부에 저장하고, 이 값은 모듈이 허브에 붙어 있을 때만 원격으로 바꿀 수 있습니다. 따라서 <b>떠나기 전에 사무실에서</b> 모듈에 새 장소의 Wi‑Fi를 넣어 두고, 새 장소에서는 허브 PC가 <b>같은 IP(192.168.0.10)</b>를 쓰게 하는 것이 가장 간단합니다.</p>
+
+<div class="note warn"><b>핵심 두 가지.</b> ① 새 장소 Wi‑Fi는 출발 전에 대시보드에서 모듈 Wi‑Fi 목록에 <b>추가</b>합니다(지금 Wi‑Fi는 남겨 둠). ② 새 장소에서 허브 PC IP를 <b>192.168.0.10으로 고정</b>할 수 있는지 전산 담당자에게 먼저 확인합니다. 둘 중 하나라도 안 되면 모듈마다 USB 케이블로 다시 설정해야 합니다(<a href="#s6">6장</a>).</div>
+
+<nav class="toc">
+<ol>
+  <li><a href="#s1">무엇이 바뀌고 무엇이 그대로인가</a></li>
+  <li><a href="#s2">이전 방식 고르기</a></li>
+  <li><a href="#s3">출발 전 (사무실에서)</a></li>
+  <li><a href="#s4">새 장소에서 허브 PC 연결</a></li>
+  <li><a href="#s5">모듈 연결과 병상 다시 맞추기</a></li>
+  <li><a href="#s6">IP를 192.168.0.10으로 못 받을 때</a></li>
+  <li><a href="#s7">확인 체크리스트</a></li>
+  <li><a href="#s8">문제 해결</a></li>
+</ol>
+</nav>
+
+<!-- ===================================================== -->
+<h2 id="s1">1. 무엇이 바뀌고 무엇이 그대로인가</h2>
+
+<div class="flow">
+  <div class="node"><b>레이더 모듈</b>Wi‑Fi 목록(최대 3개)과 허브 주소를 내부에 저장</div>
+  <div class="arrow">Wi‑Fi<br>TCP 55011</div>
+  <div class="node"><b>무선 AP</b>새 장소의 2.4 GHz Wi‑Fi</div>
+  <div class="arrow">내부망</div>
+  <div class="node"><b>허브 PC</b>허브 서버 + 대시보드 + DB<br>지금 192.168.0.10</div>
+  <div class="arrow">TCP 8770<br>허용 IP만</div>
+  <div class="node"><b>다른 대시보드 PC</b>간호사실 등 (선택)</div>
+</div>
+
+<table>
+  <tr><th>항목</th><th>이전 후</th><th>할 일</th></tr>
+  <tr><td>허브 서버·대시보드·DB·환자 정보</td><td class="ok">그대로</td><td>PC 안에 있으므로 따로 옮길 것 없음 (<code>C:\JCOMS\MedicalRadarHub</code>, <code>C:\JCOMS\rhc_monitor_v2</code>)</td></tr>
+  <tr><td>모듈 암호화 키</td><td class="ok">그대로</td><td>같은 모듈·같은 허브를 옮기는 것이므로 그대로 씁니다</td></tr>
+  <tr><td>모듈이 접속할 Wi‑Fi</td><td class="no">바뀜</td><td>출발 전에 모듈 Wi‑Fi 목록에 새 Wi‑Fi 추가 (<a href="#s3">3장</a>)</td></tr>
+  <tr><td>허브 PC IP</td><td class="tbd">가능하면 그대로</td><td>새 장소에서도 192.168.0.10 고정 (<a href="#s2">2장</a>). 못 하면 모듈 USB 재설정</td></tr>
+  <tr><td>대시보드 API 허용 PC</td><td class="no">바뀜</td><td>지금은 개발 PC 192.168.0.4만 허용. 새 장소의 대시보드 PC IP로 바꿈 (<a href="#s4">4장</a>)</td></tr>
+  <tr><td>병상 설치값·빈방 학습</td><td class="no">다시 함</td><td>방 구조와 모듈 위치가 바뀌므로 병상마다 설치 저장과 빈방 학습을 새로 (<a href="#s5">5장</a>)</td></tr>
+</table>
+
+<div class="note">허브 PC 안의 대시보드는 <code>127.0.0.1:8770</code>으로 허브에 붙으므로 IP가 바뀌어도 설정을 바꿀 필요가 없습니다. 개발 PC(192.168.0.4)의 대시보드와 심박 비교 GUI는 새 장소의 허브에 닿지 않습니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s2">2. 이전 방식 고르기</h2>
+<p>새 장소 전산 담당자에게 아래 두 가지를 먼저 물어보고 방식을 정합니다.</p>
+<table>
+  <tr><th>질문</th><th>답이 "예"</th><th>답이 "아니요"</th></tr>
+  <tr><td>모듈용 Wi‑Fi가 <b>2.4 GHz, WPA2‑Personal</b>(암호 하나로 접속)인가? AP의 단말 간 통신 차단이 꺼져 있는가?</td><td>원격으로 Wi‑Fi 추가 가능</td><td>모듈이 붙을 수 없음. 장비용 SSID를 따로 요청</td></tr>
+  <tr><td>허브 PC를 유선으로 연결하고 <b>192.168.0.10</b>을 고정 IP(또는 DHCP 예약)로 받을 수 있는가? 모듈 Wi‑Fi와 같은 192.168.0.x 대역인가?</td><td><b>방식 A</b>: 모듈은 Wi‑Fi만 추가하면 끝</td><td><b>방식 B</b>: 모듈마다 USB로 허브 주소 재설정 (<a href="#s6">6장</a>)</td></tr>
+</table>
+
+<table>
+  <tr><th>방식</th><th>조건</th><th>모듈 작업</th><th>권장</th></tr>
+  <tr><td class="id">A</td><td>새 장소에서도 허브 PC = 192.168.0.10, 모듈 Wi‑Fi에서 닿음</td><td>출발 전 대시보드에서 Wi‑Fi 추가만. 현장 케이블 작업 없음</td><td class="ok">권장</td></tr>
+  <tr><td class="id">B</td><td>허브 PC IP가 달라짐 (예: 10.20.30.40)</td><td>모듈마다 USB 케이블로 Wi‑Fi·허브 주소 다시 설정</td><td class="tbd">A가 안 될 때만</td></tr>
+</table>
+
+<div class="note warn"><b>대시보드의 "모듈 허브 주소" 변경으로는 미리 옮길 수 없습니다.</b> 모듈은 새 주소를 120초 동안 시험해 보고, 그 주소의 허브와 연결되지 않으면 원래 주소로 돌아옵니다. 사무실에서는 새 장소의 허브 주소에 아무것도 없으므로 시험이 항상 실패합니다. 새 장소에 도착한 뒤에는 모듈이 허브에 붙지 못해 명령을 받을 수 없습니다. 그래서 IP가 바뀌면 USB 작업이 필요합니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s3">3. 출발 전 (사무실에서)</h2>
+
+<table>
+  <tr><th style="width:44px">단계</th><th>작업</th></tr>
+  <tr><td class="id">1</td><td><b>새 장소 정보 받기</b>: 모듈용 SSID, Wi‑Fi 암호(문서에 적지 말고 따로 전달), 허브 PC 고정 IP·서브넷·게이트웨이, 대시보드 PC IP들. 방식 A/B 결정(2장).</td></tr>
+  <tr><td class="id">2</td><td><b>모듈 Wi‑Fi에 새 장소 Wi‑Fi 추가</b>: 허브 PC 대시보드 → <b>전체 설정 → 모듈 Wi‑Fi</b>(또는 호실 설정 → Wi‑Fi 설정). 모든 모듈을 선택하고 목록을 아래 순서로 저장합니다.
+    <ol style="margin:6px 0 0">
+      <li>1순위: <b>지금 사무실 Wi‑Fi</b> (그대로 둠)</li>
+      <li>2순위: <b>새 장소 Wi‑Fi</b> (SSID 직접 입력 + 암호)</li>
+    </ol>
+    저장하면 모듈이 재시작해 새 목록을 시험합니다. 사무실 Wi‑Fi로 허브에 다시 붙으면 상태가 <b>적용됨</b>으로 바뀝니다(120초 안에 못 붙으면 이전 목록으로 자동 복귀).</td></tr>
+  <tr><td class="id">3</td><td><b>모든 모듈이 "적용됨"인지 확인</b>: 꺼져 있던 모듈은 다음에 켜질 때 적용되므로, 옮길 모듈은 모두 켜서 "적용됨"을 확인합니다. "실패"면 SSID 오타·저장 공간을 확인하고 다시 저장합니다.</td></tr>
+  <tr><td class="id">4</td><td><b>현재 상태 기록</b>: 모듈 시리얼 ↔ 병상 배정표, 대시보드 전체 설정의 병원 이름, <code>check-hub.bat</code> 결과를 사진이나 메모로 남깁니다.</td></tr>
+  <tr><td class="id">5</td><td><b>방식 B라면 준비물 챙기기</b>: USB 케이블, 개발 PC(또는 USB 설정 도구가 설치된 노트북), 현장 키 파일(<code>MedicalRadar\backups\com3-wifi.key</code>, USB에 따로·분실 주의). 6장을 미리 읽어 둡니다.</td></tr>
+  <tr><td class="id">6</td><td><b>종료</b>: 허브 PC를 Windows <b>시작 → 전원 → 종료</b>로 끕니다(허브 창을 먼저 닫을 필요 없음). 모듈 전원도 뽑습니다. 모듈은 저장된 목록과 낙상 상태를 내부에 기억합니다.</td></tr>
+</table>
+
+<div class="note"><b>왜 사무실 Wi‑Fi를 1순위로 두나요?</b> 모듈은 Wi‑Fi에 20초 동안 접속하지 못하면 다음 Wi‑Fi로 넘어갑니다. Wi‑Fi에는 붙었는데 허브와 60초 동안 연결되지 않아도 다음 Wi‑Fi로 넘어갑니다. 사무실에서 새 장소 Wi‑Fi를 1순위로 두면 매번 20초를 허비하고 시험 시간(120초)도 빠듯해집니다. 새 장소에서는 사무실 Wi‑Fi가 없으므로 20초 뒤 자동으로 2순위(새 장소 Wi‑Fi)로 넘어갑니다.</div>
+
+<div class="note warn"><b>새 장소 Wi‑Fi 암호는 사무실에서 검증되지 않습니다.</b> 암호가 틀려도 사무실에서는 1순위로 붙으므로 "적용됨"이 나옵니다. 암호를 두 번 확인하세요. 현장에서 틀린 것을 알면 그 모듈은 USB로 다시 설정해야 합니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s4">4. 새 장소에서 허브 PC 연결</h2>
+
+<table>
+  <tr><th style="width:44px">단계</th><th>작업</th></tr>
+  <tr><td class="id">7</td><td><b>유선 연결 후 고정 IP 설정</b>: 설정 → 네트워크 및 인터넷 → 이더넷 → <b>IP 할당 → 편집 → 수동</b>, IPv4 켜기.
+    <ul style="margin:6px 0 0">
+      <li>IP 주소: <code>192.168.0.10</code> (방식 B면 받은 IP)</li>
+      <li>서브넷 접두사 길이: <code>24</code> (255.255.255.0)</li>
+      <li>게이트웨이·DNS: 전산 담당자가 준 값</li>
+    </ul>
+    같은 화면에서 네트워크 프로필은 <b>개인 네트워크</b>로 둡니다.</td></tr>
+  <tr><td class="id">8</td><td><b>절전 확인</b>: 설정 → 시스템 → 전원 → <b>절전 모드 해제 시간 = 안 함</b>. 가능하면 UPS에 연결합니다.</td></tr>
+  <tr><td class="id">9</td><td><b>로그인</b>: 허브는 Windows 로그인 때 자동 시작됩니다(작업 표시줄의 "MedicalRadar hub" 창). <b>전원만 켜고 로그인하지 않으면 허브가 돌지 않습니다.</b></td></tr>
+  <tr><td class="id">10</td><td><b>대시보드 PC 허용 IP 바꾸기</b> (다른 PC에서 대시보드를 쓸 때):
+    <ol style="margin:6px 0 0">
+      <li><code>C:\JCOMS\MedicalRadarHub\start-hub.bat</code>을 메모장으로 열어 <code>--api-allow 192.168.0.4</code>를 새 대시보드 PC IP로 바꿉니다. 여러 대면 쉼표로: <code>--api-allow 192.168.0.21,192.168.0.22</code></li>
+      <li><code>firewall-admin.bat</code>을 메모장으로 열어 <code>remoteip=192.168.0.4</code>를 같은 IP들로 바꾼 뒤, 마우스 오른쪽 → <b>관리자 권한으로 실행</b>.</li>
+      <li>허브 창을 닫고 <code>start-hub.bat</code>을 다시 실행합니다(측정 10초쯤 끊김).</li>
+    </ol>
+    허브 PC 안의 대시보드만 쓸 때는 이 단계를 건너뜁니다.</td></tr>
+  <tr><td class="id">11</td><td><b>허브 확인</b>: <code>check-hub.bat</code> 실행 → <code>"ok": true</code>가 나오면 허브는 정상입니다(모듈은 아직 없어도 됨).</td></tr>
+</table>
+
+<div class="note">방화벽 규칙 중 모듈용(TCP 55011)은 "같은 서브넷"만 허용합니다. 모듈 Wi‑Fi가 허브 PC와 <b>다른 대역</b>(라우터로 연결)이면 <code>firewall-admin.bat</code>의 <code>remoteip=localsubnet</code>도 모듈 대역(예: <code>10.20.0.0/16</code>)으로 바꿔 관리자 권한으로 다시 실행합니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s5">5. 모듈 연결과 병상 다시 맞추기</h2>
+
+<table>
+  <tr><th style="width:44px">단계</th><th>작업</th></tr>
+  <tr><td class="id">12</td><td><b>모듈 설치·전원</b>: 새 침대 위 천장에 설치하고 5 V 2 A 이상 어댑터로 전원을 넣습니다(PC USB 포트 전원은 Wi‑Fi 송신 때 전압이 떨어져 재시작할 수 있음).</td></tr>
+  <tr><td class="id">13</td><td><b>연결 기다리기</b>: 모듈은 1순위(사무실 Wi‑Fi)를 20초 시도한 뒤 새 장소 Wi‑Fi로 넘어갑니다. 전원을 넣고 <b>1~2분 안에</b> 대시보드 병상 카드가 "실시간 수신"으로 바뀌어야 합니다.</td></tr>
+  <tr><td class="id">14</td><td><b>Wi‑Fi 상태 확인</b>: 전체 설정 → 모듈 Wi‑Fi에서 모듈마다 <b>사용 중인 Wi‑Fi = 새 장소 SSID</b>, 신호 세기 확인. 침대 천장 위치에서 −70 dBm보다 강해야 합니다. 약하면 AP 위치를 조정합니다.</td></tr>
+  <tr><td class="id">15</td><td><b>병상 배정</b>: 병실·병상 번호가 바뀌었으면 병상 톱니바퀴에서 모듈을 새 병상에 배정합니다.</td></tr>
+  <tr><td class="id">16</td><td><b>설치값과 빈방 학습 다시</b>: 병상 톱니바퀴 → 배경 학습 탭에서 천장 높이·침대 배치를 새 방에 맞춰 <b>설치 저장</b>, 사람이 모두 나간 상태에서 <b>빈방 학습 시작</b>(준비 8초 + 기록 10초). 예전 방의 학습값으로는 재실·낙상 판정이 틀어집니다.</td></tr>
+  <tr><td class="id">17</td><td><b>사무실 Wi‑Fi 정리 (선택)</b>: 모든 모듈이 안정적으로 붙은 뒤 모듈 Wi‑Fi 목록을 <b>1순위 새 장소 Wi‑Fi</b>(+ 있으면 예비 Wi‑Fi)로 다시 저장합니다. 재부팅 때마다 사무실 Wi‑Fi를 20초 찾느라 늦어지는 것을 없앱니다.</td></tr>
+  <tr><td class="id">18</td><td><b>다른 대시보드 PC</b>: 전체 설정 → 허브 주소를 <code>http://192.168.0.10:8770</code>(방식 B면 새 IP)로 저장하고 상단 "실시간 수신"을 확인합니다.</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s6">6. IP를 192.168.0.10으로 못 받을 때 (방식 B)</h2>
+<p>허브 PC IP가 바뀌면 모듈이 저장한 허브 주소(192.168.0.10)로는 허브에 닿지 않습니다. 원격으로 바꿀 방법이 없으므로 모듈마다 USB 케이블로 다시 설정합니다.</p>
+<table>
+  <tr><th style="width:44px">단계</th><th>작업</th></tr>
+  <tr><td class="id">B1</td><td>4장의 7~11단계를 새 IP로 진행해 허브를 먼저 켭니다.</td></tr>
+  <tr><td class="id">B2</td><td>모듈을 USB 케이블로 설정 PC에 연결하고, 포트와 USB 장치 일련번호를 확인합니다: <code>python -m serial.tools.list_ports -v</code> 의 <code>SER=</code> 값(모듈의 HRS 시리얼이 아님).</td></tr>
+  <tr><td class="id">B3</td><td>저장소 폴더에서 실행합니다. SSID와 암호는 실행 중에 입력합니다.
+<pre><code>python -B server\wifi_gateway.py provision --usb COMx --device &lt;USB 일련번호&gt; --pc &lt;새 허브 PC IP&gt; --key-file &lt;현장 키 파일&gt;</code></pre>
+    키 파일은 지금 허브와 같은 키(<code>MedicalRadar\backups\com3-wifi.key</code>)를 씁니다. 다른 키를 쓰면 허브가 모듈 접속을 거부합니다.</td></tr>
+  <tr><td class="id">B4</td><td>모듈을 천장에 다시 달고 전원을 넣은 뒤 5장의 13단계부터 진행합니다.</td></tr>
+</table>
+<div class="note">방식 B는 모듈 수만큼 케이블 작업이 들고, USB 설정 도구가 깔린 PC가 필요합니다. 새 장소 전산 담당자에게 192.168.0.10 고정(DHCP 예약)을 먼저 요청하는 편이 훨씬 빠릅니다.</div>
+
+<!-- ===================================================== -->
+<h2 id="s7">7. 확인 체크리스트</h2>
+<table>
+  <tr><th>확인 항목</th></tr>
+  <tr><td>☐ 출발 전: 모든 모듈 Wi‑Fi 목록이 "적용됨" (1순위 사무실, 2순위 새 장소)</td></tr>
+  <tr><td>☐ 새 장소: 허브 PC 유선·고정 IP, 절전 "안 함", 로그인 상태</td></tr>
+  <tr><td>☐ <code>check-hub.bat</code>에서 <code>"ok": true</code>, 모든 모듈 <code>"online": true</code></td></tr>
+  <tr><td>☐ 모듈 Wi‑Fi 화면: 사용 중 Wi‑Fi가 새 장소 SSID, 신호 −70 dBm보다 강함</td></tr>
+  <tr><td>☐ 모든 병상 설치 저장·빈방 학습 다시 완료</td></tr>
+  <tr><td>☐ 허브 PC를 재부팅하고 로그인하면 허브가 다시 실행됨, 모듈이 스스로 다시 붙음</td></tr>
+  <tr><td>☐ 다른 대시보드 PC: 허브 주소 저장, "실시간 수신" 표시. 허용하지 않은 PC에서는 거부됨</td></tr>
+  <tr><td>☐ (선택) 모듈 Wi‑Fi 목록에서 사무실 Wi‑Fi 정리</td></tr>
+</table>
+
+<!-- ===================================================== -->
+<h2 id="s8">8. 문제 해결</h2>
+<table>
+  <tr><th>증상</th><th>원인</th><th>조치</th></tr>
+  <tr><td>모듈이 2분이 지나도 "측정 대기"</td><td>새 장소 Wi‑Fi 암호 오류, 5 GHz 전용, 단말 간 통신 차단, 출발 전 Wi‑Fi 추가가 "적용됨"이 아니었음</td><td>모듈 Wi‑Fi 화면에서 해당 모듈이 아예 안 보이면 Wi‑Fi 단계 문제입니다. SSID·암호·AP 설정을 확인하고, 안 되면 USB로 다시 설정(6장)</td></tr>
+  <tr><td>Wi‑Fi에는 붙는데 허브에 안 붙음</td><td>허브 PC IP가 192.168.0.10이 아님, 허브 미실행(로그인 안 함), 방화벽 55011, 모듈과 허브가 다른 대역</td><td><code>ipconfig</code>로 IP 확인, <code>check-hub.bat</code>, 4장 방화벽 안내 확인</td></tr>
+  <tr><td>모듈이 붙었다 끊겼다 반복</td><td>신호 약함, 전원 부족, 사무실 Wi‑Fi와 같은 SSID가 새 장소에도 있음</td><td>신호·어댑터 확인. 같은 SSID가 있으면 목록을 새 장소 Wi‑Fi 하나로 정리</td></tr>
+  <tr><td>다른 PC 대시보드: "이 PC는 허브 사용이 허용되지 않았습니다"</td><td><code>--api-allow</code>에 그 PC IP 없음</td><td>4장 10단계로 IP 추가 후 허브 다시 시작</td></tr>
+  <tr><td>다른 PC 대시보드: "허브 연결 끊김"</td><td>방화벽 8770 허용 IP 누락, 허브 주소 오입력</td><td><code>firewall-admin.bat</code> 수정 후 관리자 실행, 브라우저로 <code>http://&lt;허브 IP&gt;:8770/api/health</code> 확인</td></tr>
+  <tr><td>재실·낙상 판정이 이상함</td><td>예전 방의 설치값·학습값 그대로</td><td>5장 16단계: 설치 저장과 빈방 학습 다시</td></tr>
+  <tr><td>모든 PC에서 갑자기 "허브 연결 끊김"</td><td>허브 PC 절전·재부팅 후 로그인 안 함·랜선 빠짐</td><td>허브 PC를 깨우고 로그인. 모듈은 허브가 돌아오면 스스로 다시 붙음</td></tr>
+</table>
+
+<footer>MedicalRadar 운영 허브 PC 이전·네트워크 연결 안내 · 2026‑12‑09 · 관련 문서: MedicalRadar 현장 네트워크·설치 안내, MedicalRadar 기능정의서, JCOMS 대시보드 사용설명서</footer>
+</main>
+</body>
+</html>
