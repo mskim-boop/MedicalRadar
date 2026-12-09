@@ -38,6 +38,10 @@ POST /api/hub-address {"serials": [...], "address": "192.168.0.20", "port": 5501
                       move modules to another hub address (hub_wifi.py). Something must already answer at
                       that address unless force; "address": null forgets a stored change.
 POST /api/wifi/scan  {"serial": "..."}   networks the module sees: [{ssid, rssi, channel, secured}] strongest first
+GET  /api/record?serial=               raw frames kept on the hub PC (hub_record.py): [{serial, hour, bytes, kept,
+                                       reasons}] newest first
+POST /api/record/mark {"serial": "...", "note": "lying still"}   keep this hour and the one before for a staged
+                      trial; the note goes to keep.txt and the events (kind record_mark)
 
 POSTs need "Content-Type: application/json" and "X-MedicalRadar-Action: <last path segment>", with a
 Content-Length (a chunked body is read as empty).
@@ -274,6 +278,12 @@ class Api:
             if job is None:
                 raise LookupError("no update of this module since the hub started")
             return job.status()
+        if path == "/api/record":
+            recorder = self.hub.recorder
+            if recorder is None:
+                raise LookupError("raw recording is off (hub --raw-hours 0)")
+            return {"hours": recorder.hours, "paused": recorder.paused,
+                    "recordings": recorder.listing((query.get("serial") or [None])[0])}
         if path == "/api/learn":
             serial = (query.get("serial") or [""])[0]
             job = self.hub.learn_jobs.get(serial)
@@ -303,6 +313,19 @@ class Api:
             return {"ok": True, "id": bed_id}
         if path == "/api/ota/all":
             return self.hub.start_rollout(str(body.get("path", "")))
+        if path == "/api/record/mark":
+            serial, note = str(body.get("serial", "")), body.get("note", "")
+            if not isinstance(note, str) or len(note) > 200 or "\r" in note or "\n" in note:
+                raise ValueError("note: one line of text up to 200 characters")
+            if self.hub.recorder is None:
+                raise LookupError("raw recording is off (hub --raw-hours 0)")
+            with self.hub.lock:
+                dev = self.hub.devices.get(serial)
+            if dev is None:
+                raise LookupError("module has not connected since the hub started")
+            kept = self.hub.recorder.keep(dev, f"mark {note}".strip())
+            self.store.event(serial, "record_mark", note)
+            return {"ok": True, "kept": kept}
         if path == "/api/hub-address":
             serials = body.get("serials", [body.get("serial")] if body.get("serial") else None)
             if not isinstance(serials, list) or not serials or not all(isinstance(s, str) for s in serials):
