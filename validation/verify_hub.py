@@ -1084,6 +1084,22 @@ class RecorderTest(ApiHarness):
         self.assertIn(",FC,", engine)
         profile = next(folders[0].glob("profile-*.hrp2"))
         self.assertEqual(profile.read_bytes(), PROFILE.read_bytes())
+        import urllib.error
+        import urllib.request
+        base = f"http://127.0.0.1:{self.api_port}/api/record/file?serial={serial}&hour={folders[0].name}"
+        with urllib.request.urlopen(f"{base}&name=uart.bin", timeout=10) as r:
+            self.assertEqual(r.read(), (folders[0] / "uart.bin").read_bytes())         # copied to another PC
+        for name, code in (("..%5Ct.db", 400), ("keep.txt", 200), ("frames.csv", 200)):
+            try:
+                with urllib.request.urlopen(f"{base}&name={name}", timeout=10) as r:
+                    self.assertEqual(code, r.status)
+            except urllib.error.HTTPError as e:
+                with e:
+                    self.assertEqual(code, e.code)
+        with self.assertRaises(urllib.error.HTTPError) as missing:
+            urllib.request.urlopen(base.replace(folders[0].name, "20200101_00") + "&name=uart.bin", timeout=10)
+        self.assertEqual(missing.exception.code, 404)
+        missing.exception.close()
         if len(folders) == 1:                       # (a run across the turn of an hour is two files)
             import csv
             import subprocess
