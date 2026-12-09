@@ -771,6 +771,21 @@ class WifiFakeModule(threading.Thread):
         return "end"
 
 
+_TEST_KEY = []
+
+
+def sign_build(data):
+    """Base64 signature of [data] by a test key that the hub's dashboard_store is switched to."""
+    import base64
+    import dashboard_store
+    import hub_crypto
+    if not _TEST_KEY:
+        _TEST_KEY.extend(hub_crypto.new_key(1024)[:3])
+    n, e, d = _TEST_KEY
+    dashboard_store.PUBLIC_N, dashboard_store.PUBLIC_E = n, e
+    return base64.b64encode(hub_crypto.sign(n, d, data)).decode()
+
+
 class DashboardReleaseTest(ApiHarness):
     """Dashboard builds uploaded by the development PC and fetched by every dashboard PC."""
 
@@ -789,13 +804,15 @@ class DashboardReleaseTest(ApiHarness):
                 z.writestr(name, b"x")
         return buf.getvalue()
 
-    def upload(self, data, action="dashboard", note="개발 PC"):
+    def upload(self, data, action="dashboard", note="개발 PC", signature=True):
         import json
         import urllib.parse
         import urllib.request
         req = urllib.request.Request(f"http://127.0.0.1:{self.api_port}/api/dashboard", data=data)
         req.add_header("Content-Type", "application/octet-stream")
         req.add_header("X-Note", urllib.parse.quote(note))
+        if signature:
+            req.add_header("X-Signature", sign_build(data) if signature is True else signature)
         if action:
             req.add_header("X-MedicalRadar-Action", action)
         try:
@@ -822,10 +839,11 @@ class DashboardReleaseTest(ApiHarness):
         first = self.release("e6da388")
         code, body = self.upload(first)
         self.assertEqual(code, 200, body)
-        self.assertEqual((body["version"], body["size"], body["sha256"], body["note"]),
-                         ("e6da388", len(first), hashlib.sha256(first).hexdigest(), "개발 PC"))
+        self.assertEqual((body["version"], body["size"], body["sha256"], body["note"], body["signature"]),
+                         ("e6da388", len(first), hashlib.sha256(first).hexdigest(), "개발 PC", sign_build(first)))
         code, info = self.call("/api/dashboard")
-        self.assertEqual((code, info["version"], info["sha256"]), (200, "e6da388", body["sha256"]))
+        self.assertEqual((code, info["version"], info["sha256"], info["signature"]),
+                         (200, "e6da388", body["sha256"], body["signature"]))
         self.assertEqual(self.download(), (200, first))
         # newer builds replace it as the latest; only the newest three zips stay on the hub
         for n in range(4):
@@ -834,7 +852,9 @@ class DashboardReleaseTest(ApiHarness):
             self.assertEqual(self.upload(newest)[0], 200)
         self.assertEqual(self.call("/api/dashboard")[1]["version"], "build3")
         self.assertEqual(self.download(), (200, newest))
-        self.assertEqual(len(list((Path(self.tmp.name) / "dashboard").glob("dashboard-*.zip"))), 3)
+        folder = Path(self.tmp.name) / "dashboard"
+        self.assertEqual(len(list(folder.glob("dashboard-*.zip"))), 3)
+        self.assertEqual(len(list(folder.glob("dashboard-*.zip.sig"))), 3)
 
     def test_refuses_what_is_not_a_release(self):
         before = self.call("/api/dashboard")[1]
@@ -849,6 +869,17 @@ class DashboardReleaseTest(ApiHarness):
             self.assertIn(why, body["error"])
         self.assertEqual(self.upload(self.release(), action=None)[0], 403)
         self.assertEqual(self.call("/api/dashboard")[1], before)        # the latest build is untouched
+
+    def test_refuses_unsigned_or_foreign_builds(self):
+        before = self.call("/api/dashboard")[1]
+        build = self.release("evil1")
+        code, body = self.upload(build, signature=False)
+        self.assertEqual((code, "unsigned" in body["error"]), (400, True))
+        other = self.release("other")
+        for forged in (sign_build(other), "bm90IGEgc2lnbmF0dXJl", "!!"):   # another zip's, junk, not base64
+            code, body = self.upload(build, signature=forged)
+            self.assertEqual(code, 400, forged)
+        self.assertEqual(self.call("/api/dashboard")[1], before)
 
 
 class DashboardFeedTest(unittest.TestCase):
@@ -889,15 +920,21 @@ class DashboardFeedTest(unittest.TestCase):
         self.server.server_close()
         self.tmp.cleanup()
 
-    def publish(self, release_id, version, data=None, digest=True):
+    def publish(self, release_id, version, data=None, digest=True, signature=True):
         data = data or DashboardReleaseTest.release(version)
         name = f"dashboard-{version}.zip"
         self.files[f"/dl/{release_id}/{name}"] = data
         asset = {"name": name, "size": len(data), "browser_download_url": f"{self.base}/dl/{release_id}/{name}"}
         if digest:
             asset["digest"] = "sha256:" + hashlib.sha256(data).hexdigest()
+        assets = [{"name": "notes.txt", "size": 1, "browser_download_url": "x"}, asset]
+        if signature:
+            sig = (sign_build(data) if signature is True else signature).encode()
+            self.files[f"/dl/{release_id}/{name}.sig"] = sig
+            assets.append({"name": name + ".sig", "size": len(sig),
+                           "browser_download_url": f"{self.base}/dl/{release_id}/{name}.sig"})
         self.releases = {"id": release_id, "name": f"대시보드 {version}", "body": "알림 창 개선\n세부",
-                         "assets": [{"name": "notes.txt", "size": 1, "browser_download_url": "x"}, asset]}
+                         "assets": assets}
         return data
 
     def test_takes_each_new_release_once(self):
@@ -909,18 +946,20 @@ class DashboardFeedTest(unittest.TestCase):
         first = self.publish(1, "7d8b3c2")
         self.assertEqual(feed.check(), "7d8b3c2")
         info = dashboard_store.latest(folder)
-        self.assertEqual((info["version"], info["note"]), ("7d8b3c2", "알림 창 개선"))
+        self.assertEqual((info["version"], info["note"], info["signature"]),
+                         ("7d8b3c2", "알림 창 개선", sign_build(first)))
         self.assertEqual(dashboard_store.latest_file(folder).read_bytes(), first)
         self.assertIsNone(feed.check())                                   # same release: nothing to do
         # a LAN upload stays the latest until GitHub has a new release
-        dashboard_store.save(folder, DashboardReleaseTest.release("lan1"))
+        lan = DashboardReleaseTest.release("lan1")
+        dashboard_store.save(folder, lan, signature=sign_build(lan))
         self.assertIsNone(feed.check())
         self.assertEqual(dashboard_store.latest(folder)["version"], "lan1")
         self.publish(2, "8e9f001")
         self.assertEqual(feed.check(), "8e9f001")
         self.assertEqual(dashboard_store.latest(folder)["version"], "8e9f001")
 
-    def test_refuses_a_damaged_or_wrong_download(self):
+    def test_refuses_a_damaged_wrong_or_unsigned_download(self):
         import dashboard_feed
         import dashboard_store
         folder = Path(self.tmp.name) / "dashboard"
@@ -935,7 +974,76 @@ class DashboardFeedTest(unittest.TestCase):
         self.publish(3, "abc", data=b"not a zip", digest=False)
         with self.assertRaisesRegex(ValueError, "not a zip"):
             feed.check()
+        self.publish(4, "nosig1", signature=False)
+        with self.assertRaisesRegex(ValueError, "sig missing"):
+            feed.check()
+        self.publish(5, "forged1", digest=False, signature=sign_build(b"something else"))
+        with self.assertRaisesRegex(ValueError, "signature does not match"):
+            feed.check()
         self.assertEqual(dashboard_store.latest(folder), {})              # none of them was kept
+
+
+class ApiHttpsTest(ApiHarness):
+    """Dashboards on other PCs: HTTPS with the hub's own certificate and the access token."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from hub_api import Api, serve
+        from hub_crypto import api_identity
+        cert, key, cls.token, cls.fp = api_identity(Path(cls.tmp.name) / "api-tls")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(cert, key)
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            cls.tls_port = s.getsockname()[1]
+        # trust_loopback=False: this test's 127.0.0.1 client stands for another PC
+        cls.tls_server = serve(Api(cls.hub, cls.store), cls.tls_port, tls=ctx, token=cls.token,
+                               trust_loopback=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tls_server.shutdown()
+        super().tearDownClass()
+
+    def get(self, scheme, token=None, path="/api/health"):
+        import urllib.request
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        req = urllib.request.Request(f"{scheme}://127.0.0.1:{self.tls_port}{path}")
+        if token is not None:
+            req.add_header("Authorization", f"Bearer {token}")
+        try:
+            with urllib.request.urlopen(req, timeout=10, context=ctx) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_other_pcs_need_https_and_the_access_code(self):
+        self.assertEqual(self.get("http", self.token)[0], 403)            # plain HTTP: refused
+        self.assertEqual(self.get("https")[0], 401)                       # no code
+        self.assertEqual(self.get("https", self.token + "x")[0], 401)     # wrong code
+        code, body = self.get("https", self.token)
+        self.assertEqual(code, 200, body)
+        code, info = self.get("https", self.token, "/api/dashboard")
+        self.assertEqual(code, 200)
+        # the certificate a client sees is the one in the access code
+        with socket.create_connection(("127.0.0.1", self.tls_port)) as raw:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with ctx.wrap_socket(raw) as tls:
+                self.assertEqual(hashlib.sha256(tls.getpeercert(True)).hexdigest(), self.fp)
+        code_file = (Path(self.tmp.name) / "api-tls" / "dashboard-access-code.txt").read_text(encoding="utf-8")
+        self.assertIn(f"{self.token}.{self.fp}", code_file)
+        # the same files on the next start: same certificate and code
+        from hub_crypto import api_identity
+        self.assertEqual(api_identity(Path(self.tmp.name) / "api-tls")[2:], (self.token, self.fp))
+
+    def test_this_pc_keeps_plain_http(self):
+        self.assertEqual(self.call("/api/health")[0], 200)                # the first server: loopback trusted
 
 
 class WifiTest(ApiHarness):

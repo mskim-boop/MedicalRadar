@@ -580,6 +580,9 @@ def build_parser():
                         "suspected fall are kept until deleted by hand; 0 = no recording)")
     p.add_argument("--api-allow", default="",
                    help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
+    p.add_argument("--api-plain", action="store_true",
+                   help="let other PCs use the API over plain HTTP without an access code (not recommended); "
+                        "by default they need https:// and the code in <db dir>/api-tls/dashboard-access-code.txt")
     p.add_argument("--dashboard-feed", default="mskim-boop/jcoms_health_dash",
                    help="GitHub repository whose latest release carries dashboard builds for the dashboards "
                         "to update from (dashboard_feed.py; empty = off)")
@@ -595,7 +598,18 @@ def main(argv=None):
     if args.api_port:
         allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
         api = Api(hub, store)
-        serve(api, args.api_port, args.api_bind, allow)
+        tls = token = None
+        if args.api_bind not in ("127.0.0.1", "::1", "localhost") and not args.api_plain:
+            import ssl
+            from hub_crypto import api_identity
+            folder = Path(args.db).resolve().parent / "api-tls"
+            cert, key, token, fp = api_identity(folder)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls.load_cert_chain(cert, key)
+            print(f"dashboard API HTTPS for other PCs: certificate {fp[:16]}..., "
+                  f"access code in {folder / 'dashboard-access-code.txt'}", flush=True)
+        serve(api, args.api_port, args.api_bind, allow, tls=tls, token=token)
         print(f"dashboard API http://{args.api_bind}:{args.api_port}/api/live"
               + (f" (also for {', '.join(allow)})" if allow else ""), flush=True)
         if args.dashboard_feed:

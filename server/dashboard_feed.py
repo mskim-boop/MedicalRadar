@@ -1,9 +1,11 @@
 """Fetch new dashboard builds from GitHub, so the development PC can publish from anywhere.
 
 The development PC (tool/publish_update.py in jcoms_health_dash) attaches the release zip
-dashboard-<version>.zip to a GitHub release of the public repository. The hub asks GitHub for the
+dashboard-<version>.zip and its signature dashboard-<version>.zip.sig to a GitHub release of the public
+repository. The hub asks GitHub for the
 latest release every few minutes; when that release changed since the hub last looked, it downloads
-the zip, checks it like an upload (dashboard_store.save) and offers it to the dashboards of the LAN.
+the zip, checks its signature and contents like an upload (dashboard_store.save) and offers it to the
+dashboards of the LAN.
 Only outgoing HTTPS from the hub PC is needed; nothing has to reach the hospital network from outside.
 
 A build uploaded over the LAN (POST /api/dashboard) stays the latest until GitHub gets a new release.
@@ -64,11 +66,16 @@ class GithubFeed:
         digest = asset.get("digest") or ""
         if digest.startswith("sha256:") and hashlib.sha256(data).hexdigest() != digest[7:].lower():
             raise ValueError(f"{asset['name']}: SHA-256 differs from GitHub's")
+        sigs = [a for a in release.get("assets", []) if a.get("name") == asset["name"] + ".sig"]
+        if not sigs:
+            raise ValueError(f"{asset['name']}.sig missing in the release: builds must be signed")
+        signature = self._get(sigs[0]["browser_download_url"], 4096, "application/octet-stream").decode("ascii", "replace")
+        dashboard_store.check_signature(data, signature.strip())
         inside = dashboard_store.version_of(data)
         if inside != version:
             raise ValueError(f"{asset['name']} holds version {inside}")
         note = (release.get("body") or release.get("name") or "").strip().splitlines()
-        dashboard_store.save(self.directory, data, note[0] if note else "")
+        dashboard_store.save(self.directory, data, note[0] if note else "", signature.strip())
         tmp = self.directory / (STATE + ".part")
         tmp.write_text(json.dumps({"id": release.get("id"), "version": version}), encoding="utf-8")
         tmp.replace(self.directory / STATE)

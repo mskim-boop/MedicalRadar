@@ -23,9 +23,10 @@ GET  /api/ota/all                      progress / result of the last hospital-wi
 POST /api/firmware   raw .bin body (Content-Type: application/octet-stream, X-File-Name: name.bin)
                       keeps the image on the hub PC and answers {"path", "sha256", "size"} for /api/ota*,
                       so a dashboard on another PC can update modules with a file of its own PC
-POST /api/dashboard  raw release zip (application/octet-stream, X-MedicalRadar-Action: dashboard, X-Note: text)
+POST /api/dashboard  raw release zip (application/octet-stream, X-MedicalRadar-Action: dashboard, X-Note: text,
+                      X-Signature: base64 RSA signature by the development PC's key; unsigned builds are refused)
                       keeps it as the latest dashboard build (dashboard_store.py); answers its description
-GET  /api/dashboard                    latest dashboard build {"version", "sha256", "size", "uploaded", "note"} or {}
+GET  /api/dashboard                    latest dashboard build {"version", "sha256", "size", "uploaded", "note", "signature"} or {}
 GET  /api/dashboard/file               the latest build's zip, for dashboards that update themselves
 POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4, "right": 0.4, "front": -1,
                       "back": 1, "margin": 0.8, "bed_height": 0.3}}   empty-room learning (hub_learn.py);
@@ -57,9 +58,12 @@ Times are local "YYYY-MM-DD HH:MM:SS".
 """
 import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
+import socket
+import ssl
 import threading
 import time
 from datetime import datetime, timedelta
@@ -460,11 +464,18 @@ def save_firmware(directory, data, name):
     return {"path": str(path), "sha256": sha, "size": len(data)}
 
 
-def serve(api, port=8770, host="127.0.0.1", allow=()):
-    """JSON API. Callers other than this PC must be in [allow] (IP addresses)."""
+def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trust_loopback=True):
+    """JSON API. Callers other than this PC must be in [allow] (IP addresses).
+
+    With [tls] (an ssl.SSLContext) and [token], the same port also speaks HTTPS, and callers from
+    other PCs must use it and send "Authorization: Bearer <token>"; this PC may still use plain HTTP.
+    [trust_loopback] False treats this PC like another one (tests).
+    """
     allowed = LOOPBACK | {str(a) for a in allow}
     if host not in LOOPBACK and not allow:
         raise ValueError("listening beyond this PC needs --api-allow with the dashboard PCs' addresses")
+    if (tls is None) != (token is None):
+        raise ValueError("HTTPS needs both a certificate and an access token")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -472,10 +483,19 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
 
         def permitted(self):
             client = self.client_address[0].removeprefix("::ffff:")
-            if client in allowed:
+            if client not in allowed:
+                self.send(403, {"error": f"{client} may not use this hub; add it to --api-allow"})
+                return False
+            if tls is None or (trust_loopback and client in LOOPBACK):
                 return True
-            self.send(403, {"error": f"{client} may not use this hub; add it to --api-allow"})
-            return False
+            if not isinstance(self.connection, ssl.SSLSocket):
+                self.send(403, {"error": "use https:// with the hub access code"})
+                return False
+            given = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+            if not hmac.compare_digest(given.encode(), token.encode()):
+                self.send(401, {"error": "wrong or missing hub access code"})
+                return False
+            return True
 
         def send(self, code, obj):
             body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
@@ -546,7 +566,8 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
                     self.send(403, {"error": "missing X-MedicalRadar-Action or octet-stream content type"})
                     return
                 note = unquote(self.headers.get("X-Note", ""))
-                self.handle_call(lambda: dashboard_store.save(api.dashboard_dir, body, note))
+                signature = self.headers.get("X-Signature", "")
+                self.handle_call(lambda: dashboard_store.save(api.dashboard_dir, body, note, signature))
                 return
             if url.path == "/api/firmware":
                 if (self.headers.get("X-MedicalRadar-Action") != "firmware" or
@@ -561,6 +582,28 @@ def serve(api, port=8770, host="127.0.0.1", allow=()):
                 return
             self.handle_call(lambda: api.post(url.path, json.loads(body or b"{}")))
 
-    server = ThreadingHTTPServer((host, port), Handler)
+    class Server(ThreadingHTTPServer):
+        def finish_request(self, request, client_address):
+            secure = None
+            if tls is not None:
+                request.settimeout(10)
+                try:
+                    if request.recv(1, socket.MSG_PEEK) == b"":     # a TLS ClientHello: answer in HTTPS
+                        secure = tls.wrap_socket(request, server_side=True)
+                    (secure or request).settimeout(None)
+                except (OSError, ssl.SSLError):
+                    return
+            try:
+                super().finish_request(secure or request, client_address)
+            finally:
+                if secure is not None:
+                    with contextlib.suppress(OSError, ssl.SSLError):
+                        secure.close()
+
+        def shutdown_request(self, request):
+            with contextlib.suppress(OSError):
+                super().shutdown_request(request)
+
+    server = Server((host, port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True, name="api").start()
     return server
