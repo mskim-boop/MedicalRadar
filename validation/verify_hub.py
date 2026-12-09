@@ -1045,5 +1045,91 @@ class LearnTest(ApiHarness):
         self.assertIsNone(self.hub.devices[serial].learn)
 
 
+class RecorderTest(ApiHarness):
+    """Rolling raw recording: what the hub receives can be replayed, and an alarm's hour is kept."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from hub_record import Recorder
+        cls.hub.recorder = Recorder(Path(cls.tmp.name) / "raw", 6)
+
+    @classmethod
+    def tearDownClass(cls):
+        for dev in list(cls.hub.devices.values()):
+            cls.hub.recorder.close(dev)
+        super().tearDownClass()
+
+    def test_frames_are_kept_around_a_fall_and_replay_to_the_same_alarm(self):
+        serial = "HRS-2026-0050"
+        fall = packets(SAMPLES / "03_fall" / "uart.bin")
+        module = FakeModule(self.port, self.key, serial, fall)
+        module.start()
+        module.closed.wait(60)
+        time.sleep(3)
+        self.assertIn("fall_suspected", [e["kind"] for e in self.call(f"/api/events?serial={serial}&from=2026-01-01")[1]])
+        status, listing = self.call(f"/api/record?serial={serial}")
+        self.assertEqual(status, 200)
+        rows = listing["recordings"]
+        self.assertTrue(rows and all(r["serial"] == serial for r in rows))
+        self.assertTrue(any(r["kept"] and any("fall_suspected" in why for why in r["reasons"]) for r in rows))
+        folders = [Path(self.tmp.name) / "raw" / serial / r["hour"] for r in rows]
+        self.hub.recorder.close(self.hub.devices[serial])
+        raw = b"".join((f / "uart.bin").read_bytes() for f in sorted(folders))
+        self.assertEqual(raw, b"".join(fall))                                          # every packet, in order
+        frames = [line for f in sorted(folders) for line in (f / "frames.csv").read_text().splitlines()[1:]
+                  if not line.startswith("gap,")]
+        self.assertEqual(len(frames), len(fall))
+        engine = "".join((f / "engine.csv").read_text() for f in folders)
+        self.assertIn(",FC,", engine)
+        profile = next(folders[0].glob("profile-*.hrp2"))
+        self.assertEqual(profile.read_bytes(), PROFILE.read_bytes())
+        if len(folders) == 1:                       # (a run across the turn of an hour is two files)
+            import csv
+            import subprocess
+            sys.path.insert(0, str(ROOT / "validation"))
+            from gui_parity import build
+            replay = Path(self.tmp.name) / "replay.exe"
+            build(replay)
+            out = subprocess.run([str(replay), str(profile), str(folders[0] / "uart.bin"), "--fall-state"],
+                                 capture_output=True, text=True, check=True).stdout
+            states = {row["fall_state"] for row in csv.DictReader(out.splitlines())}
+            self.assertIn("1", states)                                                   # the alarm replays
+
+    def test_marks_keep_the_hour_and_go_to_the_events(self):
+        serial = "HRS-2026-0051"
+        module = FakeModule(self.port, self.key, serial, packets(SAMPLES / "02_occupied" / "uart.bin")[:80], fps=20)
+        module.start()
+        deadline = time.time() + 10
+        while time.time() < deadline and serial not in self.hub.devices:
+            time.sleep(.1)
+        time.sleep(1)
+        self.assertEqual(self.call("/api/record/mark", {"serial": serial, "note": "a\nb"}, "mark")[0], 400)
+        status, body = self.call("/api/record/mark", {"serial": serial, "note": "lying still"}, "mark")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["kept"])
+        module.closed.wait(15)
+        rows = self.call(f"/api/record?serial={serial}")[1]["recordings"]
+        self.assertTrue(any("mark lying still" in why for r in rows for why in r["reasons"]))
+        events = self.call(f"/api/events?serial={serial}&from=2026-01-01")[1]
+        self.assertIn(("record_mark", "lying still"), [(e["kind"], e["detail"]) for e in events])
+        self.assertEqual(self.call("/api/record/mark", {"serial": "HRS-2026-0999", "note": ""}, "mark")[0], 404)
+
+    def test_old_hours_are_pruned_unless_kept(self):
+        from datetime import datetime
+        from hub_record import Recorder
+        root = Path(self.tmp.name) / "prune"
+        rec = Recorder(root, 2)
+        for name, keep in (("20261201_08", False), ("20261201_09", True), ("20261201_11", False)):
+            folder = root / "HRS-2026-0060" / name
+            folder.mkdir(parents=True)
+            (folder / "uart.bin").write_bytes(b"x")
+            if keep:
+                (folder / "keep.txt").write_text("2026-12-01 09:10:00 fall_suspected\n")
+        rec._prune(datetime(2026, 12, 1, 12, 30))
+        left = sorted(p.name for p in (root / "HRS-2026-0060").iterdir())
+        self.assertEqual(left, ["20261201_09", "20261201_11"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

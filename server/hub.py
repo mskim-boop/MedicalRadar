@@ -154,6 +154,8 @@ class Device:
                 self.ack_waiters.clear()
             elif kind == "ERR":
                 self.bad += 1
+            if self.hub.recorder is not None:
+                self.hub.recorder.line(self, line)
 
     def fall_changed(self, code):
         if code == self.fall_code:
@@ -161,6 +163,8 @@ class Device:
         old, self.fall_code = self.fall_code, code
         if code == FALL_LATCHED:
             self.hub.event(self, "fall_suspected", "")
+            if self.hub.recorder is not None:
+                self.hub.recorder.keep(self, "fall_suspected")
         elif old == FALL_LATCHED:
             self.hub.event(self, "fall_cleared", CLEAR_REASON.get(code, str(code)))
         self.command(f"C:SET_FALL {code}")  # the module NVS keeps the latch for the USB app
@@ -209,7 +213,8 @@ class Device:
 
 
 class Hub:
-    def __init__(self, profiles, default_profile=None, legacy_serial=None, store=None):
+    def __init__(self, profiles, default_profile=None, legacy_serial=None, store=None, recorder=None):
+        self.recorder = recorder  # hub_record.Recorder: rolling raw frames for replaying alarms
         self.profiles = Path(profiles) if profiles else None
         self.default_profile = Path(default_profile) if default_profile else None
         self.legacy_serial = legacy_serial
@@ -393,6 +398,8 @@ class Hub:
             dev.fall_code = int(fields["fall"])
             dev.engine_send(b"R", bytes([dev.fall_code]))
         dev.engine_send(b"G")
+        if self.recorder is not None:
+            self.recorder.gap(dev, f"connected fall={dev.fall_code}")
         if self.legacy_serial is None:
             self.legacy_serial = serial
         if self.store:
@@ -408,6 +415,8 @@ class Hub:
                 if last_seq is not None and seq != (last_seq + 1) & 0xFFFFFFFF:
                     dev.gaps += 1
                     dev.engine_send(b"G")
+                    if self.recorder is not None:
+                        self.recorder.gap(dev, "sequence")
                     if (job := dev.learn) is not None:
                         job.on_gap()
                 last_seq = seq
@@ -416,12 +425,16 @@ class Hub:
                     if zlib.crc32(packet) != crc:
                         dev.crc_errors += 1
                         dev.engine_send(b"G")
+                        if self.recorder is not None:
+                            self.recorder.gap(dev, "crc")
                         if (job := dev.learn) is not None:
                             job.on_gap()
                         continue
                     dev.frames += 1
                     dev.last_frame_at = time.monotonic()
                     dev.engine_send(b"P", packet)
+                    if self.recorder is not None:
+                        self.recorder.packet(dev, packet)
                     if (job := dev.learn) is not None:
                         job.on_packet(packet)
                 elif channel in (0, 1) and payload.startswith(b"OTA_"):
@@ -445,6 +458,8 @@ class Hub:
             with dev.send_lock:
                 dev.tls = None
             dev.engine_send(b"G")
+            if self.recorder is not None:
+                self.recorder.gap(dev, "disconnected")
             dev.presence, dev.heart, dev.breath = -1, None, None
             self.event(dev, "disconnected", address)
             if dev.ota is not None:
@@ -560,6 +575,9 @@ def build_parser():
     p.add_argument("--api-port", type=int, default=8770, help="local JSON API for the dashboard (0 = off)")
     p.add_argument("--api-bind", default="127.0.0.1",
                    help="address of the dashboard API (e.g. 192.168.0.4 for dashboards on other PCs)")
+    p.add_argument("--raw-hours", type=int, default=6,
+                   help="keep the modules' raw frames of the last N hours in <db dir>/raw (hours with a "
+                        "suspected fall are kept until deleted by hand; 0 = no recording)")
     p.add_argument("--api-allow", default="",
                    help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
     return p
@@ -568,7 +586,9 @@ def build_parser():
 def main(argv=None):
     args = build_parser().parse_args(argv)
     store = Store(args.db)
-    hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store)
+    from hub_record import Recorder
+    recorder = Recorder(Path(args.db).resolve().parent / "raw", args.raw_hours) if args.raw_hours > 0 else None
+    hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store, recorder=recorder)
     if args.api_port:
         allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
         serve(Api(hub, store), args.api_port, args.api_bind, allow)
