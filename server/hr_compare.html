@@ -1,0 +1,384 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HRS × Garmin | 심박 비교</title>
+<style>
+:root{color-scheme:dark;--bg:#0b101b;--panel:#141d2d;--edge:#29354a;--text:#f3f6fb;--muted:#a8b6cc;--hrs:#72c5ff;--garmin:#ffbb80;--mint:#85e6cb;--warn:#ffb5a6;--quiet:#7e90aa}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Malgun Gothic","맑은 고딕",system-ui,sans-serif}
+main{max-width:1480px;margin:auto;padding:24px clamp(14px,3vw,40px) 32px;display:grid;gap:14px}
+h1,h2,p{margin:0} h1{font-size:clamp(25px,3vw,37px);line-height:1.17;letter-spacing:-.055em} h2{font-size:16px;line-height:1.3;letter-spacing:-.025em}
+.intro,.chart-head,.actions,.status,.metric-top,.chart-tools{display:flex;align-items:center;gap:10px}
+.intro,.chart-head{justify-content:space-between;flex-wrap:wrap}
+.kicker,.label{display:block;font-size:12px;font-weight:700;letter-spacing:.04em;color:var(--muted)}
+.kicker{margin-bottom:4px;color:var(--mint);letter-spacing:.14em;font-size:11px}
+.status{background:var(--panel);border:1px solid var(--edge);border-radius:24px;padding:6px 12px;color:var(--muted);font-size:12px;white-space:nowrap}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--quiet);flex:none}
+.status[data-kind="live"] .dot{background:var(--mint)} .status[data-kind="error"] .dot{background:var(--warn)}
+.panel,.metric{background:var(--panel);border:1px solid var(--edge);border-radius:14px}
+.sources{display:grid;grid-template-columns:1fr 1fr;gap:16px;padding:15px}
+.source{min-width:0}
+.source .label{margin-bottom:6px}
+.source-form{display:flex;gap:8px;align-items:center;min-width:0}
+select,button{font:inherit;min-height:36px;border-radius:8px;border:1px solid #3b4b65;background:#1c293d;color:var(--text);padding:5px 10px}
+select{min-width:0;max-width:100%;width:100%;text-overflow:ellipsis}
+button{white-space:nowrap;cursor:pointer;font-size:13px;font-weight:700}
+button:hover:not(:disabled){background:#2a3b56}
+button:disabled{cursor:default;opacity:.48}
+button.primary{border-color:var(--mint);background:var(--mint);color:#092019}
+button.primary:hover:not(:disabled){background:#b3f5e3}
+button:focus-visible,select:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+.source-meta,.hint,.chart-note{color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.source-meta{margin-top:6px;min-height:18px}
+.metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.metric{padding:12px 15px;min-width:0}
+.metric-top{justify-content:space-between;min-height:18px}
+.metric .unit{color:var(--muted);font-size:12px;font-weight:700}
+.metric .value{font-size:clamp(33px,5.7vw,62px);font-weight:750;line-height:1.12;letter-spacing:-.055em;font-variant-numeric:tabular-nums}
+.metric .sub{color:var(--muted);font-size:12px;min-height:18px;overflow-wrap:anywhere}
+.hrs-color{color:var(--hrs)} .garmin-color{color:var(--garmin)} .delta-color{color:var(--mint)}
+.chart{padding:14px 15px 10px;min-width:0}
+.chart-tools,.actions{flex-wrap:wrap}
+.legend{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)}
+.swatch{display:inline-block;width:16px;height:3px;border-radius:10px;background:currentColor}
+.chart select{width:auto;min-height:32px;font-size:13px}
+.chart-wrap{position:relative;margin-top:10px}
+canvas{display:block;width:100%;height:clamp(190px,30vh,340px)}
+.chart-empty{pointer-events:none;position:absolute;inset:0 0 26px 38px;display:grid;place-content:center;justify-items:center;padding:10px;text-align:center}
+.chart-empty strong{font-size:16px;color:var(--text);background:var(--panel);padding:0 8px}
+.chart-empty span{font-size:12px;color:var(--muted);background:var(--panel);padding:0 8px}
+[hidden]{display:none!important}
+.summary{padding:14px 15px;display:grid;gap:10px}
+.stat-grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:6px;margin:0}
+.stat-grid div{min-width:0;padding:7px 9px;border-radius:8px;background:#101827}
+.stat-grid dt{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
+.stat-grid dd{margin:2px 0 0;font-size:clamp(16px,2.45vw,25px);font-weight:700;font-variant-numeric:tabular-nums}
+.stat-grid .pairs dd{color:var(--mint)}
+.message{padding:9px 12px;border:1px solid var(--edge);border-radius:8px;color:var(--mint);font-size:13px;overflow-wrap:anywhere}
+.message[data-error="yes"]{color:var(--warn)}
+.actions button{min-height:32px}
+.action-end{margin-left:auto}
+@media(max-width:720px){
+  main{padding-top:16px;gap:10px}.sources{grid-template-columns:1fr;gap:12px;padding:12px}.metric{padding:9px 10px}
+  .metrics{gap:6px}.metric .value{font-size:clamp(26px,8vw,46px)}.metric .unit{display:none}.metric .label{font-size:11px}
+  .stat-grid{grid-template-columns:repeat(4,minmax(0,1fr))}.action-end{margin-left:0}
+}
+@media(max-width:430px){.stat-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.chart-tools{gap:7px}}
+</style>
+</head>
+<body>
+<main>
+  <header class="intro">
+    <div><p class="kicker">HRS × GARMIN · LIVE</p><h1>심박수 비교</h1></div>
+    <div id="connection" class="status" role="status" data-kind="wait"><span class="dot"></span><span id="connectionText">화면 연결 중</span></div>
+  </header>
+
+  <section class="panel sources" aria-label="비교 장비 선택">
+    <div class="source">
+      <label id="hrsLabel" class="label" for="hrsSelect">HRS 대시보드 시리얼</label>
+      <div id="hrsForm" class="source-form">
+        <select id="hrsSelect" disabled><option value="" disabled selected>시리얼 선택</option></select>
+        <button id="hrsApply" type="button" disabled>적용</button>
+      </div>
+      <div id="hrsStatus" class="source-meta">대시보드 연결 대기 중</div>
+    </div>
+    <div class="source">
+      <label class="label" for="garminSelect">Garmin 심박 송출 장치</label>
+      <div class="source-form">
+        <select id="garminSelect" disabled><option value="" disabled selected>Garmin 장치 선택</option></select>
+        <button id="garminApply" type="button" disabled>연결</button>
+      </div>
+      <div id="garminStatus" class="source-meta">Garmin에서 BLE 심박 송출을 켜 주세요.</div>
+    </div>
+  </section>
+  <div id="message" class="message" role="status" hidden></div>
+
+  <section class="metrics" aria-label="현재 심박과 차이">
+    <article class="metric">
+      <div class="metric-top"><h2 class="label">HRS 현재 심박</h2><span class="unit">BPM</span></div>
+      <div id="hrsBpm" class="value hrs-color">—</div><div id="hrsDetail" class="sub">시리얼 미선택</div>
+    </article>
+    <article class="metric">
+      <div class="metric-top"><h2 class="label">Garmin 현재 심박</h2><span class="unit">BPM</span></div>
+      <div id="garminBpm" class="value garmin-color">—</div><div id="garminDetail" class="sub">BLE 심박 대기</div>
+    </article>
+    <article class="metric">
+      <div class="metric-top"><h2 class="label">차이 · HRS − Garmin</h2><span class="unit">BPM</span></div>
+      <div id="delta" class="value delta-color">—</div><div id="score" class="sub">두 장비의 비교값 대기</div>
+    </article>
+  </section>
+
+  <section class="panel chart" aria-labelledby="chartTitle">
+    <div class="chart-head">
+      <div><h2 id="chartTitle">심박수 추이</h2><p class="chart-note">BPM · 새 값이 없으면 선이 이어지지 않습니다.</p></div>
+      <div class="chart-tools">
+        <span class="legend"><span class="swatch hrs-color"></span>HRS</span>
+        <span class="legend"><span class="swatch garmin-color"></span>Garmin</span>
+        <select id="window" aria-label="그래프 표시 구간"><option value="120">2분</option><option value="600" selected>10분</option><option value="1800">30분</option><option value="3600">60분</option></select>
+      </div>
+    </div>
+    <div class="chart-wrap">
+      <canvas id="chart" aria-label="시간에 따른 HRS와 Garmin 심박 추이" role="img"></canvas>
+      <div class="chart-empty" id="chartEmpty"><strong id="chartReason">심박 데이터를 기다리는 중</strong><span id="chartHint">두 장비를 선택하면 수신 상태가 표시됩니다.</span></div>
+    </div>
+  </section>
+
+  <section class="panel summary" aria-labelledby="summaryTitle">
+    <div class="chart-head">
+      <h2 id="summaryTitle">비교 통계</h2>
+      <div class="actions">
+        <button id="reset" type="button" disabled>통계 초기화</button>
+        <button id="open" type="button" hidden>저장 폴더 열기</button>
+        <button id="save" class="primary action-end" type="button" disabled>비교 결과 저장</button>
+      </div>
+    </div>
+    <dl class="stat-grid">
+      <div class="pairs"><dt>비교 쌍</dt><dd id="pairCount">0</dd></div>
+      <div><dt>평균 차이 (BPM)</dt><dd id="bias">—</dd></div>
+      <div><dt>평균 절대 오차 (BPM)</dt><dd id="mae">—</dd></div>
+      <div><dt>RMSE (BPM)</dt><dd id="rmse">—</dd></div>
+      <div><dt>평균 상대 일치율</dt><dd id="meanScore">—</dd></div>
+      <div><dt>최저 상대 일치율</dt><dd id="minScore">—</dd></div>
+      <div><dt>95% 이상 비율</dt><dd id="good">—</dd></div>
+      <div><dt>상관계수</dt><dd id="corr">—</dd></div>
+    </dl>
+    <p class="hint">상대 일치율은 Garmin 대비 두 장비의 차이를 표현한 값입니다. 의료기기 정확도나 임상 검증 결과를 뜻하지 않습니다.</p>
+  </section>
+</main>
+<script>
+"use strict";
+const byId = id => document.getElementById(id);
+const finite = value => typeof value === "number" && Number.isFinite(value);
+const text = (id, value) => { const node = byId(id); if (node.textContent !== value) node.textContent = value; };
+const number = (value, places = 1) => finite(value) ? value.toFixed(places) : "—";
+const signed = (value, places = 1) => finite(value) ? (value > 0 ? "+" : "") + number(value, places) : "—";
+const percent = value => finite(value) ? number(value) + "%" : "—";
+const initial = {history:[], point:null, stats:{n:0}, modules:[], garmin_devices:[], serial:"", garmin_address:"", source_mode:"hub"};
+let snapshot = initial, connected = false, firstResponse = false, busy = false, generation = 0, timer, polling = false, saved = false;
+const controls = {
+  serial:{id:"hrsSelect", apply:"hrsApply", empty:"시리얼 선택", clear:"시리얼 선택 해제", action:"적용", clearAction:"해제", draft:null},
+  garmin_address:{id:"garminSelect", apply:"garminApply", empty:"Garmin 장치 선택", clear:"연결 해제하고 다시 검색", action:"연결", clearAction:"다시 검색", draft:null}
+};
+const hasDraft = key => controls[key].draft !== null && controls[key].draft !== (snapshot[key] || "");
+
+function renderChoices(key, rows) {
+  const box = controls[key], select = byId(box.id);
+  const active = snapshot[key] || "", chosen = box.draft ?? active;
+  const options = new Map(rows);
+  for (const value of [active, chosen]) {
+    if (value && !options.has(value)) options.set(value, value + " · 현재 목록에서 미확인");
+  }
+  const placeholderLabel = active ? box.clear : box.empty;
+  const signature = JSON.stringify([placeholderLabel, ...options]);
+  if (signature !== box.signature) {
+    const placeholder = new Option(placeholderLabel, "");
+    placeholder.disabled = !active;
+    select.replaceChildren(placeholder, ...[...options].map(([value, label]) => new Option(label, value)));
+    box.signature = signature;
+  }
+  if (select.value !== chosen) select.value = chosen;
+  select.disabled = busy || !connected || !options.size;
+  byId(box.apply).disabled = busy || !connected || !hasDraft(key);
+  text(box.apply, active && !chosen ? box.clearAction : box.action);
+}
+
+function render() {
+  const p = connected ? snapshot.point : null, s = connected ? snapshot.stats || {} : {};
+  const hrs = p?.hrs, garmin = p?.garmin;
+  const local = snapshot.source_mode === "local";
+  const source = local ? "로컬 수신" : "시리얼 미선택";
+  byId("hrsForm").hidden = local;
+  text("hrsLabel", local ? "HRS 로컬 입력" : "HRS 대시보드 시리얼");
+  const hrsRows = (snapshot.modules || []).filter(d => d.serial).map(d => [
+    d.serial, [d.serial, d.label, d.online ? "온라인" : "오프라인"].filter(Boolean).join(" · ")
+  ]);
+  const garminRows = (snapshot.garmin_devices || []).filter(d => d.address).map(d => [
+    d.address, [d.name || "이름 없는 BLE 장치", d.address].join(" · ")
+  ]);
+  renderChoices("serial", hrsRows);
+  renderChoices("garmin_address", garminRows);
+  text("hrsStatus", connected ? (snapshot.hrs_status || "HRS 연결 대기 중") + (hasDraft("serial") ? " · 선택 미적용" : "") : "HRS 상태를 확인할 수 없음");
+  text("garminStatus", connected ? (snapshot.garmin_status || "Garmin에서 BLE 심박 송출을 켜 주세요.") + (hasDraft("garmin_address") ? " · 선택 미적용" : "") : "Garmin 상태를 확인할 수 없음");
+  text("hrsBpm", number(hrs));
+  text("garminBpm", finite(garmin) ? String(garmin) : "—");
+  text("delta", signed(p?.diff));
+  text("hrsDetail", [snapshot.serial || source, p?.presence && p.presence !== "-" ? "재실 " + p.presence : ""].filter(Boolean).join(" · "));
+  text("garminDetail", snapshot.garmin_name || snapshot.garmin_address || "BLE 심박 대기");
+  text("score", finite(p?.acc) ? "Garmin 대비 상대 일치율 " + percent(p.acc) : "두 장비의 비교값 대기");
+  text("pairCount", String(s.n || 0));
+  text("bias", signed(s.bias, 2));
+  text("mae", number(s.mae, 2));
+  text("rmse", number(s.rmse, 2));
+  text("meanScore", percent(s.acc));
+  text("minScore", percent(s.acc_min));
+  text("good", percent(s.good));
+  text("corr", number(s.r, 3));
+  const unapplied = Object.keys(controls).some(hasDraft);
+  byId("save").disabled = busy || !connected || !s.n || unapplied;
+  byId("reset").disabled = busy || !connected || !s.n || unapplied;
+  byId("open").disabled = busy || !connected || !saved;
+  byId("connection").dataset.kind = connected ? "live" : "error";
+  text("connectionText", connected ? "화면 연결됨" : "화면 연결 끊김 · 재시도 중");
+  draw();
+}
+
+function draw() {
+  const canvas = byId("chart"), width = canvas.clientWidth, height = canvas.clientHeight;
+  if (!width || !height) return;
+  const ratio = Math.min(window.devicePixelRatio || 1, 2);
+  const sw = Math.round(width * ratio), sh = Math.round(height * ratio);
+  if (canvas.width !== sw) canvas.width = sw;
+  if (canvas.height !== sh) canvas.height = sh;
+  const g = canvas.getContext("2d");
+  g.setTransform(ratio, 0, 0, ratio, 0, 0);
+  g.fillStyle = "#141d2d";
+  g.fillRect(0, 0, width, height);
+  const count = +byId("window").value;
+  const rows = connected ? (snapshot.history || []).slice(-count) : [];
+  const values = rows.flatMap(p => [p.hrs, p.garmin]).filter(finite);
+  byId("chartEmpty").hidden = !!values.length;
+  const noChoice = snapshot.source_mode === "hub" && !snapshot.serial;
+  if (firstResponse) {
+    text("chartReason", connected ? (noChoice ? "HRS 시리얼을 선택하세요" : "수신된 심박값 없음") : "화면 연결이 끊겼습니다");
+    text("chartHint", connected ? (noChoice ? "지정한 시리얼의 값만 사용합니다." : "위 장비 상태와 Garmin의 BLE 심박 송출을 확인하세요.") : "서버에 다시 연결되면 그래프가 복원됩니다.");
+  }
+  const low = values.length ? Math.max(0, Math.floor((Math.min(...values) - 5) / 10) * 10) : 50;
+  const high = values.length ? Math.max(low + 20, Math.ceil((Math.max(...values) + 5) / 10) * 10) : 110;
+  const step = Math.max(10, Math.ceil((high - low) / 60) * 10);
+  const left = 38, right = width - 10, top = 9, bottom = height - 25;
+  const y = bpm => bottom - (bottom - top) * (bpm - low) / (high - low);
+  const x = i => right - (right - left) * (rows.length - 1 - i) / (count - 1);
+  g.font = "11px system-ui, sans-serif";
+  g.textBaseline = "middle";
+  g.fillStyle = "#a8b6cc";
+  g.strokeStyle = "#2b3850";
+  g.lineWidth = 1;
+  for (let bpm = low; bpm <= high; bpm += step) {
+    const yy = y(bpm);
+    g.beginPath(); g.moveTo(left, yy); g.lineTo(right, yy); g.stroke();
+    g.fillText(bpm, 4, yy);
+  }
+  for (let i = rows.length - 1; i >= 0; i -= Math.ceil(count / (width < 500 ? 3 : 5))) {
+    const label = rows[i].t || "";
+    const pos = Math.max(left, Math.min(x(i) - g.measureText(label).width / 2, right - g.measureText(label).width));
+    g.fillText(label, pos, height - 10);
+  }
+  for (const [key, color] of [["hrs", "#72c5ff"], ["garmin", "#ffbb80"]]) {
+    g.strokeStyle = color;
+    g.fillStyle = color;
+    g.lineWidth = 2;
+    g.beginPath();
+    let pen = false, last = -1;
+    rows.forEach((row, i) => {
+      const val = row[key];
+      if (!finite(val)) { pen = false; return; }
+      if (pen) g.lineTo(x(i), y(val)); else g.moveTo(x(i), y(val));
+      pen = true;
+      last = i;
+    });
+    g.stroke();
+    if (last >= 0) {
+      g.beginPath(); g.arc(x(last), y(rows[last][key]), 3, 0, Math.PI * 2); g.fill();
+    }
+  }
+}
+
+async function poll() {
+  if (polling) return;
+  polling = true;
+  const version = generation;
+  const start = performance.now();
+  try {
+    const response = await fetch("/state", {cache:"no-store", signal:AbortSignal.timeout(4500)});
+    if (!response.ok) throw new Error(String(response.status));
+    const next = await response.json();
+    if (version === generation) {
+      firstResponse = true;
+      snapshot = next;
+      connected = true;
+      render();
+    }
+  } catch {
+    if (version === generation) {
+      firstResponse = true;
+      connected = false;
+      render();
+    }
+  } finally {
+    polling = false;
+    timer = setTimeout(poll, Math.max(100, 1000 - (performance.now() - start)));
+  }
+}
+
+function showMessage(message, isError = false) {
+  const node = byId("message");
+  text("message", message);
+  node.dataset.error = isError ? "yes" : "no";
+  node.hidden = !message;
+}
+
+async function post(kind, body, contentType) {
+  const headers = {"X-HR-Compare":kind};
+  if (contentType) headers["Content-Type"] = contentType;
+  const response = await fetch("/" + kind, {method:"POST", headers, body, signal:AbortSignal.timeout(10000)});
+  if (!response.ok) throw new Error((await response.text()).trim().slice(0, 250) || "HTTP " + response.status);
+  return response;
+}
+
+async function run(label, fn) {
+  if (busy) return;
+  busy = true;
+  showMessage("");
+  render();
+  try { await fn(); }
+  catch (error) { showMessage(label + " 실패 · " + error.message, true); }
+  finally {
+    busy = false;
+    render();
+    if (!polling) { clearTimeout(timer); poll(); }
+  }
+}
+
+for (const [key, box] of Object.entries(controls)) {
+  byId(box.id).addEventListener("change", event => {
+    box.draft = event.target.value === (snapshot[key] || "") ? null : event.target.value;
+    render();
+  });
+  byId(box.apply).addEventListener("click", () => run("장비 변경", async () => {
+    const selected = box.draft;
+    if (selected === null) return;
+    await post("select", JSON.stringify({[key]:selected}), "application/json");
+    generation++;
+    box.draft = null;
+    saved = false;
+    byId("open").hidden = true;
+    snapshot = {...snapshot, [key]:selected, history:[], point:null, stats:{n:0},
+                ...(key === "garmin_address" ? {garmin_name:"", garmin_status:selected ? "Garmin 변경 중" : "Garmin 다시 검색 중"} : {hrs_status:selected ? "HRS 시리얼 변경 중" : "HRS 시리얼 선택 대기 중"})};
+  }));
+}
+byId("window").addEventListener("change", draw);
+window.addEventListener("resize", draw);
+byId("reset").addEventListener("click", () => run("통계 초기화", async () => {
+  await post("reset");
+  generation++;
+  snapshot = {...snapshot, stats:{n:0}};
+  showMessage("비교 통계를 초기화했습니다.");
+}));
+byId("save").addEventListener("click", () => run("비교 결과 저장", async () => {
+  const response = await post("save", byId("chart").toDataURL("image/png"), "text/plain");
+  const result = await response.json();
+  saved = true;
+  byId("open").hidden = false;
+  showMessage("저장 완료 · 비교 " + result.rows + "쌍 · " + result.folder);
+}));
+byId("open").addEventListener("click", () => run("저장 폴더 열기", async () => {
+  await post("open");
+  showMessage("실행 PC에서 저장 폴더를 열었습니다.");
+}));
+draw();
+poll();
+</script>
+</body>
+</html>
