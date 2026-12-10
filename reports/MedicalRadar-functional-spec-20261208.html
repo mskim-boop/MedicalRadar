@@ -56,7 +56,7 @@
 <main>
 
 <h1>MedicalRadar 기능정의서</h1>
-<p class="meta">기준일 2026-12-08 · 대상: 현재 동작하는 기능 (MedicalRadar PR #1~#7, jcoms_health_dash PR #1~#7 기준)</p>
+<p class="meta">기준일 2026-12-10 · 대상: 현재 동작하는 기능 (MedicalRadar PR #1~#17, jcoms_health_dash PR #1~#17 기준)</p>
 <p class="lead">병실 침상에 설치한 비접촉 레이더 모듈(HRS)로 환자의 <b>재실 여부, 심박, 호흡, 낙상 의심</b>을 측정하고, 여러 모듈의 결과를 PC 한 대에서 모아 저장하고 대시보드로 보여 주는 시스템입니다.</p>
 
 <nav class="toc">
@@ -83,7 +83,7 @@
   <div class="node"><b>허브 (PC)</b>모듈마다 계산 엔진 1개<br>재실·심박·호흡·낙상 판정<br>1초 요약</div>
   <div class="arrow">저장</div>
   <div class="node"><b>SQLite DB</b>모듈·1초 측정값<br>이벤트·빈방학습 이력</div>
-  <div class="arrow">HTTP<br>JSON</div>
+  <div class="arrow">HTTP(같은 PC)<br>HTTPS(다른 PC)</div>
   <div class="node"><b>대시보드 (Windows 앱)</b>병상 카드·경보<br>통계·기록<br>모듈 배정</div>
 </div>
 
@@ -94,6 +94,8 @@
   <tr><td>허브</td><td><code>server/hub.py</code></td><td>다중 모듈 접속, 모듈별 엔진, 1초 요약, 저장, API</td></tr>
   <tr><td>저장소 / API</td><td><code>server/hub_store.py</code>, <code>server/hub_api.py</code></td><td>SQLite 저장, 대시보드용 JSON API</td></tr>
   <tr><td>무선 업데이트</td><td><code>server/hub_ota.py</code></td><td>모듈 펌웨어 A/B 업데이트와 자동 복귀</td></tr>
+  <tr><td>대시보드 배포본</td><td><code>server/dashboard_feed.py</code>, <code>server/dashboard_store.py</code></td><td>GitHub에서 서명된 대시보드 새 버전을 받아 검사하고 보관, 대시보드에 내려 줌(7.1)</td></tr>
+  <tr><td>API 암호화</td><td><code>server/hub_crypto.py</code></td><td>허브 자체 인증서·접속 토큰 생성, RSA 서명 검사(표준 라이브러리만 사용)</td></tr>
   <tr><td>대시보드</td><td><code>jcoms_health_dash</code> (Flutter, Windows)</td><td>병상 화면, 경보, 통계·기록, 모듈 배정</td></tr>
   <tr><td>심박 비교 도구</td><td><code>server/hr_compare.py</code></td><td>HRS 심박과 Garmin 심박계 비교, 결과 저장</td></tr>
 </table>
@@ -148,6 +150,8 @@
   <tr><td class="id">H‑08</td><td>기존 프로그램 호환</td><td><code>socket://127.0.0.1:55012</code>로 기존 USB와 같은 형식(wire 7)을 내보냅니다. 기존 모니터, 대시보드, hr_compare가 그대로 동작합니다. 대상은 처음 접속한 모듈이고, <code>--legacy-serial</code>로 바꿀 수 있습니다.</td></tr>
   <tr><td class="id">H‑09</td><td>이벤트 기록</td><td>접속, 끊김, 낙상의심, 낙상 해제, 보호자 확인, 설치·설치 종료, 프로필 변경, 업데이트 시작·확정·복귀·실패, Wi‑Fi·허브 주소 변경 (4.6).</td></tr>
   <tr><td class="id">H‑10</td><td>모듈 원격 설정</td><td>저장된 Wi‑Fi 목록·허브 주소를 모듈이 접속해 있으면 바로, 꺼져 있으면 다음 접속 때 보냅니다. 30초마다 <code>C:WIFI_STATUS</code>로 지금 Wi‑Fi·신호·허브 주소를 읽어 둡니다(6.3, 6.4).</td></tr>
+  <tr><td class="id">H‑11</td><td>대시보드 새 버전 받기</td><td>5분마다 GitHub <code>mskim-boop/jcoms_health_dash</code>의 최신 릴리스(<code>dashboard-&lt;버전&gt;.zip</code> + <code>.sig</code>)를 확인합니다. 크기 400 MB 이하, GitHub가 알려 준 SHA‑256, 개발 PC 키 서명, zip 안 <code>version.txt</code>가 모두 맞을 때만 <code>data\dashboard\</code>에 저장합니다(최근 3개). <code>--dashboard-feed ""</code>로 끕니다.</td></tr>
+  <tr><td class="id">H‑12</td><td>API 암호화·접속 코드</td><td><code>--api-bind</code>가 이 PC 밖으로 열려 있으면 같은 8770 포트에서 HTTPS도 받습니다. 첫 실행 때 <code>data\api-tls\</code>에 자체 서명 인증서(RSA‑2048)와 접속 토큰을 만들고 <code>dashboard-access-code.txt</code>에 <code>&lt;토큰&gt;.&lt;인증서 SHA‑256&gt;</code>을 적습니다. 다른 PC는 HTTPS와 <code>Authorization: Bearer &lt;토큰&gt;</code>이 필요하고(평문은 403, 토큰 틀림은 401), 이 PC(127.0.0.1)는 HTTP 그대로입니다. TLS 1.2 이상. <code>--api-plain</code>으로 끕니다.</td></tr>
 </table>
 
 <!-- ===================================================== -->
@@ -320,7 +324,7 @@
 
 <!-- ===================================================== -->
 <h2 id="s5">5. 허브 API</h2>
-<p>주소 <code>http://127.0.0.1:8770</code>. 기본은 이 PC 안에서만 접속할 수 있습니다. 다른 PC의 대시보드를 쓰려면 허브를 <code>--api-bind 0.0.0.0 --api-allow 192.168.0.10</code>처럼 허용할 IP를 적어 시작하고, Windows 방화벽에서 그 IP의 TCP 8770 수신을 허용합니다. 목록에 없는 주소는 403으로 거부하며, 목록 없이 외부에 열려고 하면 허브가 시작하지 않습니다. 시각 형식은 <code>YYYY-MM-DD HH:MM:SS</code>(현지 시각)입니다.</p>
+<p>주소 <code>http://127.0.0.1:8770</code>. 기본은 이 PC 안에서만 접속할 수 있습니다. 다른 PC의 대시보드를 쓰려면 허브를 <code>--api-bind 0.0.0.0 --api-allow 192.168.0.4</code>처럼 허용할 IP를 적어 시작하고, Windows 방화벽에서 그 IP의 TCP 8770 수신을 허용합니다. 목록에 없는 주소는 403으로 거부하며, 목록 없이 외부에 열려고 하면 허브가 시작하지 않습니다. 다른 PC는 <code>https://&lt;허브 IP&gt;:8770</code>으로 접속하고 모든 요청에 접속 토큰을 보냅니다(H‑12). 대시보드는 공인 인증기관을 믿지 않고 접속 코드에 든 인증서 지문과 같은 인증서만 받아들입니다. 시각 형식은 <code>YYYY-MM-DD HH:MM:SS</code>(현지 시각)입니다.</p>
 <table>
   <tr><th>요청</th><th>설명</th></tr>
   <tr><td><code>GET /api/health</code></td><td>동작 확인, 등록 모듈 수</td></tr>
@@ -344,6 +348,12 @@
   <tr><td><code>POST /api/hub-address</code></td><td><code>{"serials":[...],"address":"192.168.0.10","port":55011,"force":false}</code>: 모듈을 다른 허브로 옮김. 그 주소에서 아무것도 응답하지 않으면 거부(<code>force</code>로 무시). <code>"address": null</code>은 저장된 변경 취소 (6.4)</td></tr>
   <tr><td><code>POST /api/wifi/scan</code></td><td><code>{"serial"}</code>: 모듈이 자기 자리에서 보이는 Wi‑Fi를 검색해 <code>[{"ssid","rssi","channel","secured"}]</code>를 신호 센 순서로 돌려줌(같은 이름은 가장 센 것 하나, 최대 16개, 약 5초). 옛 펌웨어·연결 안 됨·업데이트/학습/Wi‑Fi 변경 중이면 거부 (6.3)</td></tr>
   <tr><td><code>POST /api/learn</code> / <code>GET /api/learn?serial=</code></td><td><code>{"serial","geometry":{"height","left","right","front","back","margin","bed_height"}}</code>(미터): 빈방 학습 시작 / 마지막 학습 결과와 지금 프로필의 침대 배치 조회 (6.2)</td></tr>
+</table>
+<table>
+  <tr><th>대시보드 배포본</th><th>설명</th></tr>
+  <tr><td><code>GET /api/dashboard</code></td><td>허브가 가진 최신 대시보드: <code>{"version","sha256","size","uploaded","note","signature"}</code>. 없거나 서명 없는 옛 파일이면 <code>{}</code></td></tr>
+  <tr><td><code>GET /api/dashboard/file</code></td><td>그 zip 파일 자체(application/zip)</td></tr>
+  <tr><td><code>POST /api/dashboard</code></td><td>zip 원본 + <code>X-Signature</code>(필수), <code>X-Note</code>: 같은 망의 개발 PC에서 직접 올릴 때. 서명이 없거나 다르면 400</td></tr>
 </table>
 <div class="note">POST 요청에는 <code>Content-Type: application/json</code>과 <code>X-MedicalRadar-Action: &lt;경로 마지막 이름&gt;</code> 헤더가 있어야 합니다. 없으면 403으로 거부합니다(웹페이지에서 몰래 보내는 요청 방지). 본문은 <code>Content-Length</code>를 붙여 보내야 합니다. 길이 없이 나눠 보내는(chunked) 본문은 빈 요청으로 처리됩니다.</div>
 
@@ -430,7 +440,8 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>알림 창 (가운데)</td><td>상단 <b>알림</b> 버튼(처리할 알림 수 배지)과 헤더 경보 문구로 엶. <b>처리할 알림</b>: 위험·주의 병상, 침상 보기, 조치완료·지속관찰·30분 후 다시 확인 기록. <b>알림 이력</b>: 측정 경보(기간·층·단계 필터, 12건 페이지)와 조치 기록. 오른쪽 알림 패널은 2026‑12‑09 제거(jcoms_health_dash #9)</td></tr>
   <tr><td>통계</td><td>침상별 심박·호흡 통계. 실시간 모드에서는 허브 DB의 최근 30일 이력(1분 단위)을 사용</td></tr>
   <tr><td>기록</td><td>침상별 측정 기록</td></tr>
-  <tr><td>전체 설정</td><td><b>병원 이름</b>(1~30자, 상단에 표시), 심박·호흡 기준값, 층 배치, <b>실시간 레이더 데이터</b> 스위치와 대시보드가 접속할 허브 주소(기본 <code>http://127.0.0.1:8770</code>)</td></tr>
+  <tr><td>전체 설정</td><td><b>병원 이름</b>(1~30자, 상단에 표시), 심박·호흡 기준값, 층 배치, <b>실시간 레이더 데이터</b> 스위치와 대시보드가 접속할 허브 주소(기본 <code>http://127.0.0.1:8770</code>, 다른 PC는 <code>https://</code>), <code>https://</code>일 때 <b>허브 접속 코드</b>(가려서 표시), <b>새 버전 자동 설치</b> 스위치(기본 켬)</td></tr>
+  <tr><td>새 버전 업데이트 (상단 버튼·자동 안내)</td><td>허브에 더 새 대시보드가 있으면 상단에 버튼이 나타납니다. 자동 설치가 켜져 있고 처리할 알림이 없으면 상단에 60초 카운트다운(지금 설치·나중에)을 보여 준 뒤 설치합니다(7.1).</td></tr>
   <tr><td>전체 설정 · 모듈 Wi‑Fi</td><td>모든 모듈의 지금 Wi‑Fi·신호·변경 상태 표. 여러 모듈을 골라 Wi‑Fi 목록(최대 3개)을 한꺼번에 보냄. 호실 설정의 <b>Wi‑Fi 설정</b>에서는 한 모듈씩, <b>주변 Wi‑Fi 검색</b>으로 고를 수 있음</td></tr>
   <tr><td>전체 설정 · 모듈 허브 주소</td><td>모듈이 접속할 허브를 바꾸는 화면(대시보드 자신의 허브 주소와 별개). 모든 모듈의 지금 허브·연결·변경 상태(대기·적용 중·이동함·실패 사유) 표, 모듈 선택 → 새 IPv4·포트(기본 55011) → 확인. 새 주소에 허브가 없으면 거부하고, 별도 확인을 거쳐 강제로 보낼 수 있음. 대기 중인 변경은 취소 가능. 2초마다 새로 고침</td></tr>
   <tr><td>호실 설정 (침상 톱니바퀴) · 사용자 설정</td><td>환자 이름(필수), 등록번호, 나이, 성별, 혈액형, 주요 질환, 특이사항</td></tr>
@@ -451,6 +462,24 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td class="id">D‑08</td><td>허브 오류 안내</td><td>허브의 거부 사유(모듈 끊김, 미설치, 학습·업데이트 중, 잘못된 펌웨어 파일 등)를 한국어 문장으로 보여 줍니다.</td></tr>
   <tr><td class="id">D‑09</td><td>모듈 Wi‑Fi</td><td><code>/api/wifi</code>, <code>/api/wifi/scan</code>(검색은 최대 25초 대기). 저장된 암호는 대시보드로 돌아오지 않습니다.</td></tr>
   <tr><td class="id">D‑10</td><td>모듈 허브 주소</td><td><code>/api/hub-address</code>. 잘못된 IPv4·포트는 보내기 전에 막습니다.</td></tr>
+  <tr><td class="id">D‑11</td><td>새 버전 확인·설치</td><td>시작할 때와 10분마다 <code>/api/dashboard</code>를 읽어, 서명이 있고 자기 <code>version.txt</code>와 다른 버전이면 알립니다. 자동 설치: 처리할 알림이 하나도 없을 때 60초 카운트다운 → 설치. 카운트다운 중 알림이 생기면 취소하고, 알림이 모두 처리되면 다시 시작합니다. <b>나중에</b>는 1시간 미룹니다. 받기에 실패하면 지금 버전을 그대로 쓰고 30분 뒤 다시 시도합니다.</td></tr>
+  <tr><td class="id">D‑12</td><td>허브 접속 보안</td><td><code>https://</code> 허브에는 접속 코드의 토큰을 <code>Authorization</code>에 실어 보내고, 인증서 SHA‑256이 코드의 지문과 다르면 연결하지 않습니다. 접속 코드는 전체 설정 파일에 저장됩니다.</td></tr>
+</table>
+
+<h3>7.1 대시보드 배포와 업데이트</h3>
+<div class="flow">
+  <div class="node"><b>개발 PC</b><code>tool/publish_update.py</code><br>빌드 → zip → 서명</div>
+  <div class="arrow">GitHub<br>릴리스</div>
+  <div class="node"><b>허브</b>5분마다 확인<br>SHA‑256·서명·버전 검사</div>
+  <div class="arrow">/api/dashboard</div>
+  <div class="node"><b>대시보드</b>10분마다 확인<br>버튼 또는 자동 설치</div>
+</div>
+<table>
+  <tr><th>항목</th><th>내용</th></tr>
+  <tr><td>배포</td><td>개발 PC에서 <code>python tool/publish_update.py --note "&lt;변경 요약&gt;"</code>. 커밋된 코드만 빌드하고(작업 중 변경이 있으면 거부), Release 폴더 + VC 런타임 DLL + <code>version.txt</code>(커밋 앞 7자리)를 zip으로 묶어 <code>dashboard-&lt;버전&gt;</code> 릴리스로 올립니다. 환자 정보 <code>records/</code>는 넣지 않습니다. 같은 망이면 <code>--hub</code>로 허브에 바로 올릴 수도 있습니다.</td></tr>
+  <tr><td>서명</td><td>RSA‑3072, PKCS#1 v1.5, SHA‑256. 비밀 키는 개발 PC <code>%USERPROFILE%\.medicalradar\dashboard-signing-key.pem</code>에만 있고, 공개 키는 허브(<code>dashboard_store.PUBLIC_N</code>)와 대시보드(<code>AppUpdater.signingKeyXml</code>)에 들어 있습니다. 키를 바꾸면 허브와 대시보드를 한 번 직접 설치해야 합니다.</td></tr>
+  <tr><td>설치</td><td>대시보드가 허브에서 zip을 받아 <code>%TEMP%\rhc_update\</code>에 두고, 설치 스크립트(PowerShell)를 <code>cmd /c start</code>로 띄운 뒤 종료합니다. 스크립트는 대시보드 종료를 기다려 SHA‑256과 서명을 다시 검사하고, <code>C:\JCOMS\rhc_monitor_v2_update_backup_&lt;이전 버전&gt;</code>으로 백업(최근 2개, <code>records\</code> 제외)한 뒤 덮어쓰고 다시 실행합니다. 실패하면 백업으로 되돌리고 이전 버전을 실행합니다. 기록: <code>%TEMP%\rhc_update\install-update.log</code>.</td></tr>
+  <tr><td>직접 설치</td><td>버튼 설치가 고장 난 옛 버전(7d8b3c2, aa658cc)이나 키 교체 때는 GitHub 릴리스 <code>dashboard-direct-install-1</code>의 <code>install-dashboard.bat</code>을 실행합니다. GitHub 최신 서명 빌드를 받아 같은 스크립트로 설치합니다.</td></tr>
 </table>
 
 <h3>상태 표시 규칙</h3>
@@ -499,7 +528,10 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>주변 Wi‑Fi 검색 (COM3 실기)</td><td>허브 API로 4회 연속, 원격 PC 대시보드에서 1회</td><td class="ok">4.5~4.8초, 16개, 연결 끊김 없음</td></tr>
   <tr><td>허브 주소 변경 (가짜 모듈)</td><td>응답 없는 주소 거부·강제 시 복귀·옮겨 감(moved)·옛 펌웨어·취소 (<code>HubAddressTest</code>)</td><td class="ok">통과 (허브 테스트 14개)</td></tr>
   <tr><td>허브 주소 변경 (COM3 실기)</td><td>허브 없는 주소 / 두 번째 허브 / 원격 PC 허브</td><td class="ok">124초 뒤 복귀 / 이동 후 되돌림 / 운영 허브 이전 완료</td></tr>
-  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">60개 통과, 실기값 표시·경보·학습 확인</td></tr>
+  <tr><td>대시보드</td><td><code>flutter test</code>, 실제 COM3을 302‑1호에 배정, Windows 앱에서 화면 확인</td><td class="ok">90개 통과, 실기값 표시·경보·학습 확인</td></tr>
+  <tr><td>대시보드 배포·서명 (가짜 GitHub·허브)</td><td>서명 없음·위조 서명·다른 버전 거부, HTTPS·토큰·평문 거부, 인증서 지문 유지 (<code>DashboardReleaseTest</code>, <code>DashboardFeedTest</code>, <code>ApiHttpsTest</code>)</td><td class="ok">통과 (허브 테스트 24개)</td></tr>
+  <tr><td>대시보드 업데이트 (실기)</td><td>실제 GitHub 릴리스 → 허브 → 설치. 위조 서명 거부·정상 설치·<code>records/</code> 보존(대시보드와 같은 방식으로 설치 스크립트 실행)</td><td class="ok">개발 PC 849f509 설치, 원격 PC 허브가 GitHub에서 301cb44 수신·직접 설치 완료. 원격 PC 버튼 설치(→849f509)와 그 다음 배포의 자동 설치는 확인 예정</td></tr>
+  <tr><td>대시보드 HTTPS (교차)</td><td>Dart 대시보드 ↔ Python 허브, 맞는 코드·틀린 코드·평문</td><td class="ok">맞는 코드만 통과</td></tr>
   <tr><td>심박 정확도 (Garmin 대비)</td><td>1,015초 비교</td><td class="tbd">평균 92.3%, HRS가 약 5.9 BPM 낮음, r = 0.009</td></tr>
 </table>
 
@@ -515,16 +547,19 @@ python -B server/hub_ota.py HRS-2026-0001 --status</code></pre>
   <tr><td>USB 모드</td><td>모듈에 USB 처리 펌웨어가 남지 않습니다. 필요하면 케이블로 설치해야 합니다.</td></tr>
   <tr><td>업데이트 중 측정 공백</td><td>업데이트하는 약 50초 동안 해당 침상의 측정이 끊깁니다. 병원 전체 업데이트는 한 대씩 하므로 모듈 수 × 약 1분이 걸립니다.</td></tr>
   <tr><td>병원 전체 업데이트 실기</td><td>가짜 모듈로만 검증했습니다. 실제 모듈 여러 대로는 아직 해 보지 않았습니다.</td></tr>
-  <tr><td>API 접근 범위</td><td>기본은 허브 PC 안에서만 접속합니다. <code>--api-allow</code>에 적은 IP의 PC에서도 대시보드를 쓸 수 있습니다. API에는 로그인이 없으므로 허용 IP는 병원 내부 PC로만 한정해야 하고, 통신은 암호화되지 않습니다(병원 내부망 전제).</td></tr>
+  <tr><td>API 접근 범위</td><td>기본은 허브 PC 안에서만 접속합니다. <code>--api-allow</code>에 적은 IP의 PC는 HTTPS + 접속 코드로 접속합니다(H‑12). 접속 코드는 PC 구분 없이 하나라, 한 PC의 코드를 바꾸려면 <code>data\api-tls\</code>를 지우고 허브를 다시 켜 모든 PC에 새 코드를 넣어야 합니다. 허브 PC 안(127.0.0.1)은 암호화하지 않습니다.</td></tr>
+  <tr><td>저장 데이터 암호화</td><td>허브 DB·환자 엑셀·접속 코드는 디스크에 평문으로 있습니다. 허브 PC와 대시보드 PC에 BitLocker를 권장합니다.</td></tr>
+  <tr><td>대시보드 서명 키</td><td>개발 PC 한 곳에만 있습니다. 잃어버리면 새 키로 허브·대시보드를 직접 다시 설치해야 하고, 새면 위조 업데이트가 가능해집니다. 오프라인 백업 필요.</td></tr>
+  <tr><td>대시보드 새 버전 받기</td><td>허브 PC가 인터넷(GitHub)에 닿아야 합니다. 닿지 않으면 같은 망의 개발 PC에서 <code>publish_update.py --hub</code>로 올려야 합니다.</td></tr>
   <tr><td>환자 엑셀</td><td>대시보드에는 <code>records/patient info.xlsx</code>가 필요합니다. Python(openpyxl)으로 만든 파일은 대시보드의 엑셀 라이브러리가 읽지 못했습니다. Excel로 만든 실제 파일이 열리는지는 아직 확인하지 않았습니다.</td></tr>
   <tr><td>침대 목록 관리 화면</td><td>침대 등록·사용 중지는 API(<code>/api/beds</code>)로만 할 수 있습니다. 대시보드는 환자 엑셀의 병실 구성을 그대로 씁니다.</td></tr>
   <tr><td>모듈 전원</td><td>PC USB 포트 전원만으로는 Wi‑Fi 송신 때 전압이 떨어져 모듈이 재시작했습니다(brownout). 5 V 2 A 이상 어댑터를 써야 합니다.</td></tr>
-  <tr><td>운영 허브 위치</td><td>2026‑12‑08부터 원격 PC 192.168.0.10의 <code>C:\JCOMS\MedicalRadarHub\</code>(Python·라이브러리 포함 독립 패키지, 로그인 시 자동 실행). 대시보드는 원격 PC(<code>http://127.0.0.1:8770</code>)와 개발 PC 192.168.0.4(<code>http://192.168.0.10:8770</code>) 두 곳에서 씁니다.</td></tr>
+  <tr><td>운영 허브 위치</td><td>2026‑12‑08부터 원격 PC 192.168.0.10의 <code>C:\JCOMS\MedicalRadarHub\</code>(Python·라이브러리 포함 독립 패키지, 로그인 시 자동 실행). 대시보드는 원격 PC(<code>http://127.0.0.1:8770</code>)와 개발 PC 192.168.0.4(<code>https://192.168.0.10:8770</code> + 접속 코드) 두 곳에서 씁니다.</td></tr>
   <tr><td>허브 PC 상시 가동</td><td>허브 PC가 꺼지거나 절전에 들어가면 모든 침상의 측정이 저장되지 않습니다(모듈은 허브가 돌아오면 스스로 다시 붙음). 절전 모드는 "안 함"으로 두어야 합니다. 자동 시작은 Windows 로그인 때 실행되므로 재부팅 뒤에는 로그인이 필요합니다(로그인 없이 도는 Windows 서비스는 미구현).</td></tr>
-  <tr><td>코드 반영</td><td>2026‑12‑08 MedicalRadar #1~#7, jcoms_health_dash #1~#7을 기본 브랜치에 합쳤습니다.</td></tr>
+  <tr><td>코드 반영</td><td>2026‑12‑10 MedicalRadar #1~#17, jcoms_health_dash #1~#17을 기본 브랜치에 합쳤습니다.</td></tr>
 </table>
 
-<footer>MedicalRadar 기능정의서 · 2026‑12‑08 · 저장소: github.com/mskim-boop/MedicalRadar, github.com/mskim-boop/jcoms_health_dash</footer>
+<footer>MedicalRadar 기능정의서 · 2026‑12‑10 · 저장소: github.com/mskim-boop/MedicalRadar, github.com/mskim-boop/jcoms_health_dash</footer>
 </main>
 </body>
 </html>

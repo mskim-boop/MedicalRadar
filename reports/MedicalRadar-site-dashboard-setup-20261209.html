@@ -58,7 +58,7 @@
 <main>
 
 <h1>현장 설치: 대시보드로 허브·모듈 설정하기</h1>
-<p class="meta">기준일 2026-12-09 · 대상: 병원 현장에서 모듈을 달고 대시보드를 맞추는 설치 담당자 · 대시보드 <code>rhc_monitor_v2</code>(jcoms_health_dash <code>921c69f</code>) 기준</p>
+<p class="meta">기준일 2026-12-10 · 대상: 병원 현장에서 모듈을 달고 대시보드를 맞추는 설치 담당자 · 대시보드 <code>rhc_monitor_v2</code>(jcoms_health_dash <code>301cb44</code> 이후) 기준</p>
 <p class="lead">허브 PC를 현장 네트워크에 연결한 뒤(<a href="MedicalRadar-hub-relocation-guide-20261209.html">운영 허브 PC 이전·네트워크 연결 안내</a>), 나머지 설정은 모두 <b>대시보드 화면</b>에서 합니다. 이 문서는 그 순서를 실제 화면과 함께 설명합니다. 그림의 빨간 번호는 표의 번호와 같습니다. 그림의 병원·환자·시리얼·Wi‑Fi 이름은 예시입니다.</p>
 
 <div class="flow">
@@ -90,7 +90,7 @@
   <tr><td>모듈</td><td>천장에 달고 전원을 넣습니다. 모듈은 저장된 Wi‑Fi를 순서대로 시도하므로, 사무실에서 미리 현장 Wi‑Fi를 넣어 왔다면 전원만 넣으면 됩니다.</td></tr>
   <tr><td>병상 목록</td><td>층별 호실과 침대 수, 침대별로 달 모듈 시리얼(모듈 스티커의 <code>HRS-…</code>).</td></tr>
 </table>
-<div class="note">대시보드는 <b>허브 PC 안의 대시보드</b>로 작업하는 것이 가장 쉽습니다. 다른 PC의 대시보드는 허브에서 그 PC IP를 허용해야 붙습니다(이전 안내 4장).</div>
+<div class="note">대시보드는 <b>허브 PC 안의 대시보드</b>로 작업하는 것이 가장 쉽습니다. 다른 PC의 대시보드는 허브에서 그 PC IP를 허용하고, 허브 PC의 <b>허브 접속 코드</b>를 넣어야 붙습니다(1장, 이전 안내 4장).</div>
 
 <h2 id="s1">1. 허브 연결 확인</h2>
 <p>대시보드를 켜고 오른쪽 위를 봅니다.</p>
@@ -103,8 +103,10 @@
 <table>
   <tr><th></th><th>할 일</th></tr>
   <tr><td class="n"><span>1</span></td><td><b>실시간 레이더 데이터</b>가 켜져 있어야 합니다. 꺼져 있으면 예시 데이터만 보입니다.</td></tr>
-  <tr><td class="n"><span>2</span></td><td><b>대시보드 허브 URL</b>: 허브 PC 안의 대시보드는 <code>http://127.0.0.1:8770</code>, 다른 PC의 대시보드는 <code>http://&lt;허브 PC IP&gt;:8770</code>(예: <code>http://192.168.0.10:8770</code>). 그림의 주소는 예시입니다.</td></tr>
-  <tr><td class="n"><span>3</span></td><td><span class="btn">설정 저장</span>을 누르고 상단이 "실시간 수신"으로 바뀌는지 봅니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>대시보드 허브 URL</b>: 허브 PC 안의 대시보드는 <code>http://127.0.0.1:8770</code>, 다른 PC의 대시보드는 <code>https://&lt;허브 PC IP&gt;:8770</code>(예: <code>https://192.168.0.10:8770</code>). 그림의 주소는 예시입니다.</td></tr>
+  <tr><td class="n"><span>2‑1</span></td><td><b>다른 PC만</b>: 주소를 <code>https://</code>로 쓰면 아래에 <b>허브 접속 코드</b> 칸이 생깁니다. 허브 PC에서 <code>C:\JCOMS\MedicalRadarHub\data\api-tls\dashboard-access-code.txt</code>를 메모장으로 열어 한 줄을 복사해 붙여 넣습니다(USB·원격 데스크톱 클립보드로만 옮기고, 메신저·메일로 보내지 않습니다).</td></tr>
+  <tr><td class="n"><span>3</span></td><td><b>새 버전 자동 설치</b>는 켜 둡니다(기본). 회사가 대시보드를 고치면 허브가 받아 두고, 알림이 없을 때 1분 안내 후 대시보드가 스스로 업데이트합니다.</td></tr>
+  <tr><td class="n"><span>4</span></td><td><span class="btn">설정 저장</span>을 누르고 상단이 "실시간 수신"으로 바뀌는지 봅니다.</td></tr>
 </table>
 <p>전체 설정은 상단 오른쪽 <span class="btn">전체 설정</span>(톱니)으로 엽니다. 여기서 바꾸는 허브 URL은 <b>이 대시보드가</b> 허브에 붙는 주소이고, 모듈이 붙는 주소(4장)와는 다릅니다.</p>
 
@@ -199,12 +201,14 @@
   <li>모든 병상에서 빈방 학습 완료</li>
   <li>사람이 침대를 떠나면 카드가 "부재"로 바뀐다</li>
   <li>허브 PC 절전 "안 함", 다시 시작 후 자동 로그인·허브 자동 실행 확인</li>
+  <li>다른 PC 대시보드는 <code>https://</code> 주소와 허브 접속 코드로 "실시간 수신"</li>
+  <li>모든 대시보드의 <b>새 버전 자동 설치</b>가 켜져 있음</li>
 </ul>
 
 <h2 id="s8">8. 문제 해결</h2>
 <table>
   <tr><th>증상</th><th>먼저 볼 곳</th><th>조치</th></tr>
-  <tr><td>상단 "허브 연결 끊김"</td><td>허브 PC의 "MedicalRadar hub" 창, 1장의 허브 URL</td><td>허브 PC 로그인·허브 실행 확인. 다른 PC면 허브 URL과 허브의 허용 IP(이전 안내 4장)</td></tr>
+  <tr><td>상단 "허브 연결 끊김"</td><td>허브 PC의 "MedicalRadar hub" 창, 1장의 허브 URL</td><td>허브 PC 로그인·허브 실행 확인. 다른 PC면 허브 URL이 <code>https://</code>인지, 허브 접속 코드가 허브 PC 파일과 같은지, 허브의 허용 IP(이전 안내 4장)</td></tr>
   <tr><td>"설치할 모듈" 목록에 모듈이 없음</td><td>모듈 Wi‑Fi 목록에 그 시리얼이 "오프라인"인지</td><td>모듈 전원, Wi‑Fi 이름·암호, 허브 주소. 현장 Wi‑Fi를 미리 넣지 않았다면 USB로 다시 넣습니다(이전 안내 6장)</td></tr>
   <tr><td>Wi‑Fi를 바꿨는데 예전 Wi‑Fi로 돌아감</td><td>3-2의 5번(120초 되돌림)</td><td>새 Wi‑Fi 암호·2.4 GHz 여부, 새 Wi‑Fi에서 허브 PC로 갈 수 있는지(같은 대역, 방화벽 55011)</td></tr>
   <tr><td>카드가 계속 "측정 대기"</td><td>모듈 배정, 신호 세기</td><td>설치 저장 여부 확인, 신호가 약하면 공유기 위치 조정</td></tr>
@@ -212,7 +216,7 @@
   <tr><td>빈방 학습 실패</td><td>화면 오류 문구</td><td>사람이 나간 상태로 다시 시도. 같은 오류가 반복되면 사진과 시각을 전달</td></tr>
 </table>
 
-<footer>MedicalRadar · 현장 설치 안내 · 2026-12-09 · 함께 볼 문서: <a href="MedicalRadar-hub-relocation-guide-20261209.html">운영 허브 PC 이전·네트워크 연결 안내</a>, <a href="JCOMS-dashboard-user-manual-20261208.html">대시보드 사용설명서</a>, <a href="MedicalRadar-site-network-guide-20261208.html">현장 네트워크 안내</a></footer>
+<footer>MedicalRadar · 현장 설치 안내 · 2026-12-10 · 함께 볼 문서: <a href="MedicalRadar-hub-relocation-guide-20261209.html">운영 허브 PC 이전·네트워크 연결 안내</a>, <a href="JCOMS-dashboard-user-manual-20261208.html">대시보드 사용설명서</a>, <a href="MedicalRadar-site-network-guide-20261208.html">현장 네트워크 안내</a></footer>
 </main>
 </body>
 </html>
