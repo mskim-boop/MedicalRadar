@@ -1422,6 +1422,26 @@ class RecorderTest(ApiHarness):
         self.assertEqual(left, ["20261201_09", "20261201_11"])
 
 
+class StarterProfile(unittest.TestCase):
+    """A new module with no profile of its own gets a starter one, so it can connect and learn its room."""
+
+    def test_default_then_newest_profile(self):
+        import os
+        from hub import Hub
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            hub = Hub.__new__(Hub)
+            hub.profiles, hub.default_profile, hub.store = d, None, None
+            self.assertIsNone(hub.profile_for("HRS-2026-0009"))
+            (d / "HRS-2026-0001.hrp2").write_bytes(b"a")
+            (d / "HRS-2026-0002.hrp2").write_bytes(b"b")
+            os.utime(d / "HRS-2026-0001.hrp2", (1, 1))
+            self.assertEqual(hub.profile_for("HRS-2026-0009").name, "HRS-2026-0002.hrp2")
+            (d / "default.hrp2").write_bytes(b"c")
+            self.assertEqual(hub.profile_for("HRS-2026-0009").name, "default.hrp2")
+            self.assertEqual(hub.profile_for("HRS-2026-0001").name, "HRS-2026-0001.hrp2")  # its own wins
+
+
 class Discovery(unittest.TestCase):
     """A module that lost its hub address asks the network; the hub answers with its module port."""
 

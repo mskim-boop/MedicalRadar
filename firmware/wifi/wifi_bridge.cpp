@@ -385,6 +385,7 @@ bool scanning = false;
 void scanCommand() {
     if (otaActive || otaState == OtaState::Trial) return reply("WIFI_SCAN", "WIFI_SCAN_BUSY", false);
     if (scanning) return;  // the running scan answers
+    if (!configured) WiFi.mode(WIFI_STA);  // no sender task has started Wi-Fi yet
     WiFi.scanDelete();
     // Default dwell (300 ms a channel): shorter dwells made the scan fail. The radio is away from the
     // hub's channel for a few seconds; the hub expects that silence while it waits for the answer.
@@ -971,7 +972,7 @@ void commandLine(const char *s, bool usb) {
         }
     } else if (!usb && !strncmp(s, "C:HUB_ADDR ", 11)) {
         hubCommand(s + 11);
-    } else if (!usb && !strcmp(s, "C:WIFI_SCAN")) {
+    } else if (!strcmp(s, "C:WIFI_SCAN")) {  // also over USB: which networks can this module see?
         scanCommand();
     } else if (!usb && !strncmp(s, "C:WIFI_NETS ", 12)) {
         char buf[kNetLine];
