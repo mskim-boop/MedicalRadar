@@ -244,7 +244,17 @@ class Hub:
             return cache
         if self.profiles and (self.profiles / f"{serial}.hrp2").is_file():
             return self.profiles / f"{serial}.hrp2"
-        return self.default_profile
+        return self.default_profile or self.starter_profile()
+
+    def starter_profile(self):
+        """A new module with no profile yet still connects (so it can be installed and learn its room):
+        DIR/default.hrp2, else the newest profile in DIR. Its numbers mean little until empty-room learning."""
+        if not self.profiles or not self.profiles.is_dir():
+            return None
+        if (self.profiles / "default.hrp2").is_file():
+            return self.profiles / "default.hrp2"
+        found = sorted(self.profiles.glob("*.hrp2"), key=lambda f: f.stat().st_mtime, reverse=True)
+        return found[0] if found else None
 
     def device(self, serial):
         """The module's Device; a disconnected one is rebuilt when its profile changed (new installation)."""
