@@ -583,6 +583,8 @@ def build_parser():
     p.add_argument("--api-plain", action="store_true",
                    help="let other PCs use the API over plain HTTP without an access code (not recommended); "
                         "by default they need https:// and the code in <db dir>/api-tls/dashboard-access-code.txt")
+    p.add_argument("--discover-port", type=int, default=55012,
+                   help="UDP port where modules that lost their hub address ask for one (hub_discovery.py; 0 = off)")
     p.add_argument("--dashboard-feed", default="mskim-boop/jcoms_health_dash",
                    help="GitHub repository whose latest release carries dashboard builds for the dashboards "
                         "to update from (dashboard_feed.py; empty = off)")
@@ -617,6 +619,13 @@ def main(argv=None):
             GithubFeed(api.dashboard_dir, args.dashboard_feed,
                        log=lambda text: print(text, flush=True)).start()
     threading.Thread(target=hub.serve_legacy, args=(args.legacy_port,), daemon=True).start()
+    if args.discover_port:
+        from hub_discovery import Responder
+        try:
+            Responder(args.port, port=args.discover_port).start()
+            print(f"module discovery on UDP {args.discover_port}", flush=True)
+        except OSError as error:
+            print(f"module discovery off: UDP {args.discover_port} unavailable ({error})", flush=True)
     try:
         hub.listen(args.bind, args.port, key_bytes(args.key_file))
     except KeyboardInterrupt:
