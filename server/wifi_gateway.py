@@ -376,15 +376,19 @@ def wait_note(link, wanted, seconds):
     return None
 
 
-def provision(args):
+def provision(args, ssid=None, password=None):
+    """Send Wi-Fi name and password, hub address and module key over USB. Asks for the name and the
+    password on the console unless given (a window passes them; the password is never printed)."""
     key = key_bytes(args.key_file, create=True)
     link = usb_link(args)
     try:
         link.cmd("PING")
         if not wait_note(link, ["PONG"], 2):
             raise RuntimeError("HRS가 응답하지 않습니다.")
-        ssid = input("Wi-Fi SSID: ")
-        password = getpass("Wi-Fi 암호 (개방망이면 Enter): ")
+        if ssid is None:
+            ssid = input("Wi-Fi SSID: ")
+        if password is None:
+            password = getpass("Wi-Fi 암호 (개방망이면 Enter): ")
         link.cmd(config_command(ssid, password, args.pc, args.port, key))
         result = wait_note(link, ["WIFI_CONFIG_SAVED_REBOOT", "WIFI_BAD_CONFIG", "WIFI_CONFIG_FAILED"], 3)
         if result != "WIFI_CONFIG_SAVED_REBOOT":
