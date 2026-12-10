@@ -124,6 +124,11 @@ uint32_t seq = 0, lastFrame = 0;
 bool haveFrame = false, running = false, waiting = false;
 int configIndex = 0;
 uint32_t boot = 0, sentAt = 0;
+// Radar data UART speeds to try (921600 on most boards, 1843200 on HRS-R8A-E), see dataBaudStep.
+constexpr int kDataBauds[] = {921600, 1843200};
+constexpr uint32_t kBaudTryMs = 1500;
+int dataBaud = 0;  // index into kDataBauds
+uint32_t baudSince = 0;
 char cliReply[384];
 size_t cliReplySize = 0;
 uint8_t packet[kMaxPacket];
@@ -988,6 +993,68 @@ void commandLine(const char *s, bool usb) {
         if (s[11] < '0' || s[11] > '5' || s[12]) reply(s + 2, "INVALID_FALL", false);
         else reply(s + 2, storeNvs("hrs_alarm", "fall_code", nullptr, code) ? "FALL_SAVED" : "STORE_FAILED",
                    true);
+#ifdef HRS_DIAG
+    } else if (!strcmp(s, "C:DIAG_DATA")) {
+        // Find where the radar's data stream reaches this board: count bytes and TI magic words on each
+        // candidate input pin (data UART at 921600), and on the CLI port while no command is waiting.
+        static const int pins[] = {18, 4, 13, 14, 15, 19, 22, 23, 25, 26, 27, 33, 34, 35, 36, 39, 12, 2, 0};
+        char out[700];
+        int len = snprintf(out, sizeof(out), "DIAG_DATA");
+        uint8_t buf[256];
+        for (int pin : pins) {
+            uart_set_pin(dataPort, UART_PIN_NO_CHANGE, pin, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+            delay(20);
+            uart_flush_input(dataPort);
+            uint32_t bytes = 0, magic = 0, matched = 0;
+            const uint32_t start = millis();
+            while (millis() - start < 500) {
+                const int n = uart_read_bytes(dataPort, buf, sizeof(buf), pdMS_TO_TICKS(20));
+                for (int i = 0; i < n; ++i) {
+                    matched = buf[i] == kMagic[matched] ? matched + 1 : (buf[i] == kMagic[0] ? 1 : 0);
+                    if (matched == 8) { ++magic; matched = 0; }
+                }
+                if (n > 0) bytes += n;
+            }
+            if (len < int(sizeof(out)) - 40) len += snprintf(out + len, sizeof(out) - len, " p%d=%lu/%lu", pin,
+                                                          (unsigned long)bytes, (unsigned long)magic);
+        }
+        uart_set_pin(dataPort, UART_PIN_NO_CHANGE, 18, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+        uart_flush_input(dataPort);
+        uint32_t cli = 0;
+        const uint32_t start = millis();
+        while (millis() - start < 500) {
+            const int n = uart_read_bytes(cliPort, buf, sizeof(buf), pdMS_TO_TICKS(20));
+            if (n > 0) cli += n;
+        }
+        snprintf(out + len, sizeof(out) - len, " cli=%lu running=%d", (unsigned long)cli, int(running));
+        reply("DIAG_DATA", out, true);
+    } else if (!strncmp(s, "C:DIAG_DUMP ", 12)) {
+        // C:DIAG_DUMP <baud>: the data pin at that speed for 400 ms: bytes, TI magic words, first bytes in hex.
+        const int baud = atoi(s + 12);
+        uart_set_baudrate(dataPort, baud);
+        delay(20);
+        uart_flush_input(dataPort);
+        uint8_t buf[256], head[96];
+        size_t kept = 0;
+        uint32_t bytes = 0, magic = 0, matched = 0;
+        const uint32_t start = millis();
+        while (millis() - start < 400) {
+            const int n = uart_read_bytes(dataPort, buf, sizeof(buf), pdMS_TO_TICKS(20));
+            for (int i = 0; i < n; ++i) {
+                if (kept < sizeof(head)) head[kept++] = buf[i];
+                matched = buf[i] == kMagic[matched] ? matched + 1 : (buf[i] == kMagic[0] ? 1 : 0);
+                if (matched == 8) { ++magic; matched = 0; }
+            }
+            if (n > 0) bytes += n;
+        }
+        uart_set_baudrate(dataPort, 921600);
+        uart_flush_input(dataPort);
+        char out[320];
+        int len = snprintf(out, sizeof(out), "DIAG_DUMP baud=%d bytes=%lu magic=%lu hex=", baud,
+                           (unsigned long)bytes, (unsigned long)magic);
+        for (size_t i = 0; i < kept && len < int(sizeof(out)) - 3; ++i) len += snprintf(out + len, sizeof(out) - len, "%02x", head[i]);
+        reply("DIAG_DUMP", out, true);
+#endif
     } else if (!strcmp(s, "C:serialStatus")) {
         const uint64_t mac = ESP.getEfuseMac();
         char info[200], build[9] = "";
@@ -1033,7 +1100,7 @@ void commandLine(const char *s, bool usb) {
                  "HRS_WIFI1 state=%s radar=%s frames=%lu gaps=%lu uart_overflow=%lu sent=%lu dropped=%lu "
                  "write_errors=%lu configured=%d wifi=%d tls=%d ip=%u.%u.%u.%u rssi=%d tls_error=%d "
                  "dram_free=%u dram_min=%u nets_id=%s nets_state=%s nets_failed=%s net=%d/%u ssid_b64=%s "
-                 "nvs_used=%u nvs_free=%u nvs_total=%u nvs_ns=%s hub=%s hub_state=%s hub_failed=%s",
+                 "nvs_used=%u nvs_free=%u nvs_total=%u nvs_ns=%s hub=%s hub_state=%s hub_failed=%s data_baud=%d",
                  configured ? "BRIDGE" : "WIFI_UNCONFIGURED", running ? "RUN" : "WAIT",
                  (unsigned long)radarFrames.load(), (unsigned long)radarGaps.load(),
                  (unsigned long)uartOverflow.load(), (unsigned long)sentFrames.load(),
@@ -1045,7 +1112,7 @@ void commandLine(const char *s, bool usb) {
                  nets.id[0] ? nets.id : "-", netNames[int(netState)], netFailed[0] ? netFailed : "-",
                  netIndex.load() + 1, unsigned(nets.count), ssid, unsigned(nv.used_entries),
                  unsigned(nv.free_entries), unsigned(nv.total_entries), nvsNs[0] ? nvsNs : "-", hubNow,
-                 netNames[int(hubState)], hubFailed[0] ? hubFailed : "-");
+                 netNames[int(hubState)], hubFailed[0] ? hubFailed : "-", kDataBauds[dataBaud]);
         reply(s + 2, info, true);
     } else if (*s) {
         reply("unsupported", "WIFI_BRIDGE", false);
@@ -1098,10 +1165,32 @@ void setup() {
     if (uart) resetRadar();
 }
 
+// Until the first frame arrives after the radar starts, switch the data UART speed every kBaudTryMs.
+void dataBaudStep() {
+    if (!running || otaActive || radarFrames.load()) return;
+    if (!baudSince) baudSince = millis();
+    if (millis() - baudSince < kBaudTryMs) return;
+    dataBaud = (dataBaud + 1) % 2;
+    uart_set_baudrate(dataPort, kDataBauds[dataBaud]);
+    uart_flush_input(dataPort);
+    packetSize = 0;
+    baudSince = millis();
+}
+void dataBaudNote() {
+    static bool told = false;
+    if (told || !radarFrames.load()) return;
+    told = true;
+    char msg[40];
+    snprintf(msg, sizeof(msg), "RADAR_BAUD %d", kDataBauds[dataBaud]);
+    note(msg);
+}
+
 void loop() {
     pumpCli();
     autoConfig();
     pumpData();
+    dataBaudStep();
+    dataBaudNote();
     while (Serial.available()) feed(char(Serial.read()), true, command, commandSize, sizeof(command));
     char c;
     while (xStreamBufferReceive(inbound, &c, 1, 0) == 1) feed(c, false, netCommand, netCommandSize, sizeof(netCommand));
