@@ -2,7 +2,8 @@
 
 - 버전 및 소스 기준 태그 **medicalradar-hr-compare-v1.0.0**. [수집·비교 서비스](server/hr_compare.py), [브라우저 화면](server/hr_compare.html), [Windows 패키징](server/build_hr_compare.ps1), [변경·검증 보고서](reports/CHG-0016.md).
 - 상태 — 개발 PC 패키지 및 원격 설치·실제 동시 수신 검증 완료. `DESKTOP-FI1D073`의 `C:\JCOMS\HRS-Garmin-Compare\Start-Compare.cmd`로 배포·실행했다. HRS-2026-0001(302-1)과 Garmin HRM 200의 동시 BPM, 그래프와 비교 통계 6쌍 이상을 확인했다. [원격 배포 보고서](reports/CHG-0017.md)
-- 원격 대시보드 PC에서 릴리스 ZIP을 같은 폴더에 풀고 **Start-Compare.cmd**를 실행한다. 브라우저가 자동으로 열리지 않으면 해당 PC에서 http://127.0.0.1:8766/ 을 연다. 기존 대시보드와 허브는 계속 실행한다.
+- 배포한 원격 PC에서는 바탕화면 **HRS × Garmin 심박 비교** 바로가기를 실행한다. [바로가기 확인 기록](reports/CHG-0018.md) 새 PC에는 릴리스 ZIP 전체를 풀고 **Start-Compare.cmd**를 실행한다. 브라우저가 자동으로 열리지 않으면 해당 PC에서 http://127.0.0.1:8766/ 을 연다. 기존 대시보드와 허브는 계속 실행한다.
+- 개발 PC에도 같은 버전을 `C:\JCOMS\HRS-Garmin-Compare`에 설치하고 바탕화면에 같은 이름의 바로가기를 만들었다. 개발 PC의 로컬 HRS 허브 연결은 확인했으나, Bluetooth 어댑터 오류(코드 43)로 Garmin 수신은 미확인이다. [개발 PC 설치 기록](reports/CHG-0019.md)
 - 소스 실행은 저장소 루트에서 `python -m pip install bleak==3.0.2` 후 `python -B server/hr_compare.py --open-browser`. 빌드는 `powershell -NoProfile -ExecutionPolicy Bypass -File server/build_hr_compare.ps1 -Version medicalradar-hr-compare-v1.0.0 -OutputDirectory <출력폴더>`.
 - 패키지와 SHA-256 파일은 `D:\codex\의료레이더\프로젝트\MedicalRadar\releases\medicalradar-hr-compare-v1.0.0`에 있다.
 

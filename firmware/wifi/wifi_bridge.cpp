@@ -36,6 +36,7 @@
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WiFi.h>
+#include <WiFiUdp.h>
 #include <WiFiClientSecure.h>
 #include <driver/uart.h>
 #include <esp_bt.h>
@@ -64,6 +65,12 @@ constexpr char kHubKey[] = "hub-v1", kHubNextKey[] = "hub-next", kHubTrialKey[] 
                kHubLastKey[] = "hub-last";
 // Move to the next network after this long without Wi-Fi, or without a hub session on Wi-Fi.
 constexpr uint32_t kNetNoWifiMs = 20000, kNetNoHubMs = 60000;
+// Hub discovery: after this long on Wi-Fi without reaching the hub address, ask the local network
+// (UDP broadcast "MRHUB?" to kDiscoverPort) where a hub is, at most every kDiscoverEveryMs. The reply
+// "MRHUB <port>" names the module port; the hub is the sender. Only a hub holding the module key can
+// finish the TLS-PSK handshake, so a wrong answer costs one failed connect and nothing else.
+constexpr uint16_t kDiscoverPort = 55012;
+constexpr uint32_t kDiscoverAfterMs = 15000, kDiscoverEveryMs = 10000, kDiscoverWaitMs = 1500;
 #ifdef HRS_OTA_TEST_NO_CONFIRM
 constexpr bool kConfirm = false;  // rollback test image only: never keeps itself
 #else
@@ -689,6 +696,49 @@ void otaCommand(const char *s) {
     }
 }
 
+// Ask the local network where a hub is; true with its address when one answered.
+bool discoverHub(Hub &out) {
+    WiFiUDP udp;
+    if (!udp.begin(0)) return false;
+    char ask[40];
+    const int n = snprintf(ask, sizeof(ask), "MRHUB? %s\n", serialNo[0] ? serialNo : "-");
+    bool found = false;
+    if (udp.beginPacket(WiFi.broadcastIP(), kDiscoverPort) && udp.write(reinterpret_cast<uint8_t *>(ask), n) &&
+        udp.endPacket()) {
+        const uint32_t start = millis();
+        while (!found && millis() - start < kDiscoverWaitMs) {
+            if (udp.parsePacket() > 0) {
+                char text[32] = "";
+                const int got = udp.read(reinterpret_cast<uint8_t *>(text), sizeof(text) - 1);
+                unsigned port = 0;
+                if (got > 0 && (text[got] = 0, sscanf(text, "MRHUB %u", &port) == 1) && port && port <= 65535) {
+                    const IPAddress ip = udp.remoteIP();
+                    for (int i = 0; i < 4; ++i) out.address[i] = ip[i];
+                    out.port[0] = uint8_t(port & 0xFF);
+                    out.port[1] = uint8_t(port >> 8);
+                    found = validHub(out);
+                }
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(50));
+            }
+        }
+    }
+    udp.stop();
+    return found;
+}
+// Keep a hub found by discovery as this module's hub address (it has just completed the handshake).
+void adoptHub(const Hub &found) {
+    hub = found;
+    Preferences p;
+    if (p.begin(kNamespace, false) && p.putBytes(kHubKey, &found, sizeof(found)) == sizeof(found))
+        p.putString(kHubLastKey, "ok");
+    hubState = NetState::Confirmed;
+    char text[24], msg[48];
+    hubText(found, text, sizeof(text));
+    snprintf(msg, sizeof(msg), "HUB_FOUND hub=%s", text);
+    note(msg);
+}
+
 void sender(void *) {
     WiFi.persistent(false);
     WiFi.mode(WIFI_STA);
@@ -707,8 +757,11 @@ void sender(void *) {
         join(netIndex.load());
         wifiSince = hubSince = millis();
     };
-    const IPAddress address(hub.address[0], hub.address[1], hub.address[2], hub.address[3]);
-    const uint16_t port = hubPort(hub);
+    IPAddress address(hub.address[0], hub.address[1], hub.address[2], hub.address[3]);
+    uint16_t port = hubPort(hub);
+    // No discovery while an address or network list is on trial: that change must prove itself.
+    const bool mayDiscover = hubState != NetState::Trial && netState != NetState::Trial;
+    uint32_t discoveredAt = 0;
     WiFiClientSecure client;
     client.setPreSharedKey(kIdentity, config.key);
     client.setHandshakeTimeout(5);
@@ -719,9 +772,26 @@ void sender(void *) {
             continue;
         }
         wifiSince = millis();
-        if (!client.connect(address, port, 4000)) {
+        bool up = client.connect(address, port, 4000);
+        if (!up) {
             char error[64];
             tlsError.store(client.lastError(error, sizeof(error)));
+            Hub found{};
+            if (mayDiscover && millis() - hubSince > kDiscoverAfterMs &&
+                (!discoveredAt || millis() - discoveredAt > kDiscoverEveryMs)) {
+                discoveredAt = millis();
+                if (discoverHub(found) && memcmp(&found, &hub, sizeof(hub))) {
+                    const IPAddress there(found.address[0], found.address[1], found.address[2], found.address[3]);
+                    up = client.connect(there, hubPort(found), 4000);
+                    if (up) {
+                        address = there;
+                        port = hubPort(found);
+                        adoptHub(found);
+                    }
+                }
+            }
+        }
+        if (!up) {
             if (millis() - hubSince > kNetNoHubMs) next();  // Wi-Fi without a route to the hub
             vTaskDelay(pdMS_TO_TICKS(2000));
             continue;

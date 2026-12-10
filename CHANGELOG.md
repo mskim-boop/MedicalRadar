@@ -4,6 +4,10 @@
 
 2026-12-10 원격 PC에 동일 패키지를 배포하고 HRS-2026-0001(302-1) 및 Garmin HRM 200의 동시 수신과 비교 통계 갱신을 확인했다. [CHG-0017](reports/CHG-0017.md)
 
+원격 PC 바탕화면에 시작 바로가기를 만들고 비교 화면이 열리는 것을 확인했다. [CHG-0018](reports/CHG-0018.md)
+
+개발 PC에도 동일 포터블 비교기와 바탕화면 바로가기를 배치했다. 로컬 HRS 허브 수신을 확인했다. [CHG-0019](reports/CHG-0019.md)
+
 ## medicalradar-com6-wifi-handoff-v0.1.0
 
 `wifiCode/`에 COM6 HRS Wi‑Fi 펌웨어와 PC I/Q 수신·표시 코드, TI 입력 복구와 검증 기록을 모았다. [CHG-0014](reports/CHG-0014.md)

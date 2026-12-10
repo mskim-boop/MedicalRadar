@@ -1422,5 +1422,31 @@ class RecorderTest(ApiHarness):
         self.assertEqual(left, ["20261201_09", "20261201_11"])
 
 
+class Discovery(unittest.TestCase):
+    """A module that lost its hub address asks the network; the hub answers with its module port."""
+
+    def test_answers_a_module_and_ignores_other_datagrams(self):
+        from hub_discovery import Responder
+        logged = []
+        responder = Responder(55011, bind="127.0.0.1", port=0, log=lambda text, **_: logged.append(text)).start()
+        self.addCleanup(responder.close)
+        module = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(module.close)
+        module.settimeout(2)
+        module.sendto(b"hello", ("127.0.0.1", responder.port))
+        module.sendto(b"MRHUB? HRS-2026-0001\n", ("127.0.0.1", responder.port))
+        data, sender = module.recvfrom(64)
+        self.assertEqual(data, b"MRHUB 55011\n")
+        self.assertEqual(sender[1], responder.port)
+        module.settimeout(0.3)
+        with self.assertRaises(socket.timeout):
+            module.recvfrom(64)  # nothing for the stray datagram
+        module.sendto(b"MRHUB? HRS-2026-0001\n", ("127.0.0.1", responder.port))
+        module.settimeout(2)
+        self.assertEqual(module.recvfrom(64)[0], b"MRHUB 55011\n")
+        self.assertEqual(len(logged), 1)  # each module is logged once
+        self.assertIn("HRS-2026-0001", logged[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
