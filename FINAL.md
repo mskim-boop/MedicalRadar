@@ -1,3 +1,11 @@
+# HRS × Garmin 심박 비교 GUI
+
+- 버전 및 소스 기준 태그 **medicalradar-hr-compare-v1.0.0**. [수집·비교 서비스](server/hr_compare.py), [브라우저 화면](server/hr_compare.html), [Windows 패키징](server/build_hr_compare.ps1), [변경·검증 보고서](reports/CHG-0016.md).
+- 상태 — 개발 PC에서 소스와 Windows x64 패키지 검증 완료. 원격 배포와 실제 Garmin·HRS 동시 수신은 검증 필요.
+- 원격 대시보드 PC에서 릴리스 ZIP을 같은 폴더에 풀고 **Start-Compare.cmd**를 실행한다. 브라우저가 자동으로 열리지 않으면 해당 PC에서 http://127.0.0.1:8766/ 을 연다. 기존 대시보드와 허브는 계속 실행한다.
+- 소스 실행은 저장소 루트에서 `python -m pip install bleak==3.0.2` 후 `python -B server/hr_compare.py --open-browser`. 빌드는 `powershell -NoProfile -ExecutionPolicy Bypass -File server/build_hr_compare.ps1 -Version medicalradar-hr-compare-v1.0.0 -OutputDirectory <출력폴더>`.
+- 패키지와 SHA-256 파일은 `D:\codex\의료레이더\프로젝트\MedicalRadar\releases\medicalradar-hr-compare-v1.0.0`에 있다.
+
 # COM6 HRS Wi‑Fi 원신호 인수인계
 
 상태는 인수인계 복사본 검증 완료다. `medicalradar-com6-wifi-handoff-v0.1.0` 태그의 [wifiCode 인수인계 안내](wifiCode/README.md)에 COM6용 Wi‑Fi 펌웨어, PC 수신기, I/Q 뷰어와 실행·복구 방법을 모았다. 복사본의 SHA-256, 펌웨어 빌드 입력 생성, 수신 테스트 5개와 뷰어 CLI를 검증했다. [CHG-0014](reports/CHG-0014.md)
