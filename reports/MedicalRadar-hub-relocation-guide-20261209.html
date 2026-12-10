@@ -56,7 +56,7 @@
 <main>
 
 <h1>운영 허브 PC 이전·네트워크 연결 안내</h1>
-<p class="meta">기준일 2026-12-09 · 대상: 허브 PC를 옮기는 설치 담당자, 이전할 곳의 전산 담당자 · 허브 서버 패키지 <code>MedicalRadarHub</code>(master <code>358fa02</code>) 기준</p>
+<p class="meta">기준일 2026-12-10 · 대상: 허브 PC를 옮기는 설치 담당자, 이전할 곳의 전산 담당자 · 허브 서버 패키지 <code>MedicalRadarHub</code>(master <code>358fa02</code>) 기준</p>
 <p class="lead">지금 허브 PC(192.168.0.10)에는 허브 서버, 대시보드, 측정 DB가 모두 들어 있어서 PC를 그대로 들고 가면 됩니다. 문제는 <b>네트워크</b>입니다. 모듈은 접속할 <b>Wi‑Fi 목록</b>과 <b>허브 주소</b>(192.168.0.10:55011)를 내부에 저장하고, 이 값은 모듈이 허브에 붙어 있을 때만 원격으로 바꿀 수 있습니다. 따라서 <b>떠나기 전에 사무실에서</b> 모듈에 새 장소의 Wi‑Fi를 넣어 두고, 새 장소에서는 허브 PC가 <b>같은 IP(192.168.0.10)</b>를 쓰게 하는 것이 가장 간단합니다.</p>
 
 <div class="note warn"><b>핵심 두 가지.</b> ① 새 장소 Wi‑Fi는 출발 전에 대시보드에서 모듈 Wi‑Fi 목록에 <b>추가</b>합니다(지금 Wi‑Fi는 남겨 둠). ② 새 장소에서 허브 PC IP를 <b>192.168.0.10으로 고정</b>할 수 있는지 전산 담당자에게 먼저 확인합니다. 둘 중 하나라도 안 되면 모듈마다 USB 케이블로 다시 설정해야 합니다(<a href="#s6">6장</a>).</div>
@@ -83,7 +83,7 @@
   <div class="node"><b>무선 AP</b>새 장소의 2.4 GHz Wi‑Fi</div>
   <div class="arrow">내부망</div>
   <div class="node"><b>허브 PC</b>허브 서버 + 대시보드 + DB<br>지금 192.168.0.10</div>
-  <div class="arrow">TCP 8770<br>허용 IP만</div>
+  <div class="arrow">TCP 8770 (HTTPS)<br>허용 IP + 접속 코드</div>
   <div class="node"><b>다른 대시보드 PC</b>간호사실 등 (선택)</div>
 </div>
 
@@ -94,6 +94,8 @@
   <tr><td>모듈이 접속할 Wi‑Fi</td><td class="no">바뀜</td><td>출발 전에 모듈 Wi‑Fi 목록에 새 Wi‑Fi 추가 (<a href="#s3">3장</a>)</td></tr>
   <tr><td>허브 PC IP</td><td class="tbd">가능하면 그대로</td><td>새 장소에서도 192.168.0.10 고정 (<a href="#s2">2장</a>). 못 하면 모듈 USB 재설정</td></tr>
   <tr><td>대시보드 API 허용 PC</td><td class="no">바뀜</td><td>지금은 개발 PC 192.168.0.4만 허용. 새 장소의 대시보드 PC IP로 바꿈 (<a href="#s4">4장</a>)</td></tr>
+  <tr><td>허브 접속 코드</td><td class="ok">그대로</td><td>허브 PC의 <code>data\api-tls\</code>를 그대로 가져가므로 다른 PC 대시보드의 코드는 바꾸지 않습니다. 새 대시보드 PC에는 이 코드를 넣습니다(<a href="#s5">5장</a> 18단계)</td></tr>
+  <tr><td>대시보드 자동 업데이트</td><td class="tbd">인터넷이 있으면 그대로</td><td>허브 PC가 GitHub에 닿아야 새 버전을 받습니다. 새 장소에 인터넷이 없으면 측정은 그대로, 대시보드 업데이트만 멈춥니다</td></tr>
   <tr><td>병상 설치값·빈방 학습</td><td class="no">다시 함</td><td>방 구조와 모듈 위치가 바뀌므로 병상마다 설치 저장과 빈방 학습을 새로 (<a href="#s5">5장</a>)</td></tr>
 </table>
 
@@ -159,7 +161,7 @@
       <li>허브 창을 닫고 <code>start-hub.bat</code>을 다시 실행합니다(측정 10초쯤 끊김).</li>
     </ol>
     허브 PC 안의 대시보드만 쓸 때는 이 단계를 건너뜁니다.</td></tr>
-  <tr><td class="id">11</td><td><b>허브 확인</b>: <code>check-hub.bat</code> 실행 → <code>"ok": true</code>가 나오면 허브는 정상입니다(모듈은 아직 없어도 됨).</td></tr>
+  <tr><td class="id">11</td><td><b>허브 확인</b>: <code>check-hub.bat</code> 실행 → <code>"ok": true</code>가 나오면 허브는 정상입니다(모듈은 아직 없어도 됨). 다른 PC를 허용했다면 허브 창(<code>logs\hub.log</code>)에 <code>dashboard API HTTPS for other PCs</code>가 보여야 합니다. 인터넷이 있으면 몇 분 안에 <code>dashboard build … from GitHub</code> 또는 이미 받은 버전이라 아무 줄도 없을 수 있습니다.</td></tr>
 </table>
 
 <div class="note">방화벽 규칙 중 모듈용(TCP 55011)은 "같은 서브넷"만 허용합니다. 모듈 Wi‑Fi가 허브 PC와 <b>다른 대역</b>(라우터로 연결)이면 <code>firewall-admin.bat</code>의 <code>remoteip=localsubnet</code>도 모듈 대역(예: <code>10.20.0.0/16</code>)으로 바꿔 관리자 권한으로 다시 실행합니다.</div>
@@ -175,7 +177,7 @@
   <tr><td class="id">15</td><td><b>병상 배정</b>: 병실·병상 번호가 바뀌었으면 병상 톱니바퀴에서 모듈을 새 병상에 배정합니다.</td></tr>
   <tr><td class="id">16</td><td><b>설치값과 빈방 학습 다시</b>: 병상 톱니바퀴 → 배경 학습 탭에서 천장 높이·침대 배치를 새 방에 맞춰 <b>설치 저장</b>, 사람이 모두 나간 상태에서 <b>빈방 학습 시작</b>(준비 8초 + 기록 10초). 예전 방의 학습값으로는 재실·낙상 판정이 틀어집니다.</td></tr>
   <tr><td class="id">17</td><td><b>사무실 Wi‑Fi 정리 (선택)</b>: 모든 모듈이 안정적으로 붙은 뒤 모듈 Wi‑Fi 목록을 <b>1순위 새 장소 Wi‑Fi</b>(+ 있으면 예비 Wi‑Fi)로 다시 저장합니다. 재부팅 때마다 사무실 Wi‑Fi를 20초 찾느라 늦어지는 것을 없앱니다.</td></tr>
-  <tr><td class="id">18</td><td><b>다른 대시보드 PC</b>: 전체 설정 → 허브 주소를 <code>http://192.168.0.10:8770</code>(방식 B면 새 IP)로 저장하고 상단 "실시간 수신"을 확인합니다.</td></tr>
+  <tr><td class="id">18</td><td><b>다른 대시보드 PC</b>: 전체 설정 → 허브 주소를 <code>https://192.168.0.10:8770</code>(방식 B면 새 IP)로, <b>허브 접속 코드</b>에 허브 PC <code>C:\JCOMS\MedicalRadarHub\data\api-tls\dashboard-access-code.txt</code>의 한 줄을 넣어 저장하고 상단 "실시간 수신"을 확인합니다. 코드는 USB·원격 데스크톱 클립보드로만 옮깁니다. 허브 IP만 바뀌었으면 코드는 그대로 씁니다.</td></tr>
 </table>
 
 <!-- ===================================================== -->
@@ -214,12 +216,12 @@
   <tr><td>Wi‑Fi에는 붙는데 허브에 안 붙음</td><td>허브 PC IP가 192.168.0.10이 아님, 허브 미실행(로그인 안 함), 방화벽 55011, 모듈과 허브가 다른 대역</td><td><code>ipconfig</code>로 IP 확인, <code>check-hub.bat</code>, 4장 방화벽 안내 확인</td></tr>
   <tr><td>모듈이 붙었다 끊겼다 반복</td><td>신호 약함, 전원 부족, 사무실 Wi‑Fi와 같은 SSID가 새 장소에도 있음</td><td>신호·어댑터 확인. 같은 SSID가 있으면 목록을 새 장소 Wi‑Fi 하나로 정리</td></tr>
   <tr><td>다른 PC 대시보드: "이 PC는 허브 사용이 허용되지 않았습니다"</td><td><code>--api-allow</code>에 그 PC IP 없음</td><td>4장 10단계로 IP 추가 후 허브 다시 시작</td></tr>
-  <tr><td>다른 PC 대시보드: "허브 연결 끊김"</td><td>방화벽 8770 허용 IP 누락, 허브 주소 오입력</td><td><code>firewall-admin.bat</code> 수정 후 관리자 실행, 브라우저로 <code>http://&lt;허브 IP&gt;:8770/api/health</code> 확인</td></tr>
+  <tr><td>다른 PC 대시보드: "허브 연결 끊김"</td><td>방화벽 8770 허용 IP 누락, 허브 주소 오입력(<code>http://</code>), 접속 코드 오입력</td><td><code>firewall-admin.bat</code> 수정 후 관리자 실행. 브라우저로 <code>http://&lt;허브 IP&gt;:8770/api/health</code>를 열어 <code>use https:// with the hub access code</code>가 나오면 망·방화벽은 정상이니 주소(<code>https://</code>)와 접속 코드를 확인합니다.</td></tr>
   <tr><td>재실·낙상 판정이 이상함</td><td>예전 방의 설치값·학습값 그대로</td><td>5장 16단계: 설치 저장과 빈방 학습 다시</td></tr>
   <tr><td>모든 PC에서 갑자기 "허브 연결 끊김"</td><td>허브 PC 절전·재부팅 후 로그인 안 함·랜선 빠짐</td><td>허브 PC를 깨우고 로그인. 모듈은 허브가 돌아오면 스스로 다시 붙음</td></tr>
 </table>
 
-<footer>MedicalRadar 운영 허브 PC 이전·네트워크 연결 안내 · 2026‑12‑09 · 관련 문서: MedicalRadar 현장 네트워크·설치 안내, MedicalRadar 기능정의서, JCOMS 대시보드 사용설명서</footer>
+<footer>MedicalRadar 운영 허브 PC 이전·네트워크 연결 안내 · 2026‑12‑10 · 관련 문서: MedicalRadar 현장 네트워크·설치 안내, MedicalRadar 기능정의서, JCOMS 대시보드 사용설명서</footer>
 </main>
 </body>
 </html>
