@@ -58,7 +58,7 @@
 <main>
 
 <h1>현장 설치: 대시보드로 허브·모듈 설정하기</h1>
-<p class="meta">기준일 2026-12-10 · 대상: 병원 현장에서 모듈을 달고 대시보드를 맞추는 설치 담당자 · 대시보드 <code>rhc_monitor_v2</code>(jcoms_health_dash <code>301cb44</code> 이후) 기준</p>
+<p class="meta">기준일 2026-12-10 · 대상: 병원 현장에서 모듈을 달고 대시보드를 맞추는 설치 담당자 · 대시보드 <code>rhc_monitor_v2</code>(jcoms_health_dash <code>5a26d15</code> 이후) 기준</p>
 <p class="lead">허브 PC를 현장 네트워크에 연결한 뒤(<a href="MedicalRadar-hub-relocation-guide-20261209.html">운영 허브 PC 이전·네트워크 연결 안내</a>), 나머지 설정은 모두 <b>대시보드 화면</b>에서 합니다. 이 문서는 그 순서를 실제 화면과 함께 설명합니다. 그림의 빨간 번호는 표의 번호와 같습니다. 그림의 병원·환자·시리얼·Wi‑Fi 이름은 예시입니다.</p>
 
 <div class="flow">
@@ -99,33 +99,34 @@
   <tr><td><img src="site-setup-img/live.jpg" alt="실시간 수신" height="30"></td><td class="ok">허브와 연결됨. 2장으로 넘어갑니다.</td></tr>
   <tr><td><img src="site-setup-img/disc.jpg" alt="허브 연결 끊김" height="30"></td><td class="no">허브에 닿지 않음. 아래 허브 주소를 확인합니다.</td></tr>
 </table>
-<figure><img src="site-setup-img/12b.jpg" alt="전체 설정 아래쪽: 실시간 레이더 데이터와 대시보드 허브 URL"><figcaption>그림 1. 전체 설정(아래로 스크롤) → 실시간 레이더 데이터와 대시보드 허브 URL</figcaption></figure>
+<figure><img src="site-setup-img/12b.jpg" alt="전체 설정 → 허브 연결"><figcaption>그림 1. 전체 설정 → 허브 연결: 실시간 레이더 데이터와 대시보드 허브 URL</figcaption></figure>
 <table>
   <tr><th></th><th>할 일</th></tr>
   <tr><td class="n"><span>1</span></td><td><b>실시간 레이더 데이터</b>가 켜져 있어야 합니다. 꺼져 있으면 예시 데이터만 보입니다.</td></tr>
   <tr><td class="n"><span>2</span></td><td><b>대시보드 허브 URL</b>: 허브 PC 안의 대시보드는 <code>http://127.0.0.1:8770</code>, 다른 PC의 대시보드는 <code>https://&lt;허브 PC IP&gt;:8770</code>(예: <code>https://192.168.0.10:8770</code>). 그림의 주소는 예시입니다.</td></tr>
   <tr><td class="n"><span>2‑1</span></td><td><b>다른 PC만</b>: 주소를 <code>https://</code>로 쓰면 아래에 <b>허브 접속 코드</b> 칸이 생깁니다. 허브 PC에서 <code>C:\JCOMS\MedicalRadarHub\data\api-tls\dashboard-access-code.txt</code>를 메모장으로 열어 한 줄을 복사해 붙여 넣습니다(USB·원격 데스크톱 클립보드로만 옮기고, 메신저·메일로 보내지 않습니다).</td></tr>
-  <tr><td class="n"><span>3</span></td><td><b>새 버전 자동 설치</b>는 켜 둡니다(기본). 회사가 대시보드를 고치면 허브가 받아 두고, 알림이 없을 때 1분 안내 후 대시보드가 스스로 업데이트합니다.</td></tr>
+  <tr><td class="n"><span>3</span></td><td><b>프로그램 업데이트</b> 메뉴의 <b>새 버전 자동 설치</b>는 켜 둡니다(기본). 회사가 대시보드를 고치면 허브가 받아 두고, 알림이 없을 때 1분 안내 후 대시보드가 스스로 업데이트합니다.</td></tr>
   <tr><td class="n"><span>4</span></td><td><span class="btn">설정 저장</span>을 누르고 상단이 "실시간 수신"으로 바뀌는지 봅니다.</td></tr>
 </table>
-<p>전체 설정은 상단 오른쪽 <span class="btn">전체 설정</span>(톱니)으로 엽니다. 여기서 바꾸는 허브 URL은 <b>이 대시보드가</b> 허브에 붙는 주소이고, 모듈이 붙는 주소(4장)와는 다릅니다.</p>
+<p>전체 설정은 상단 오른쪽 <span class="btn">전체 설정</span>(톱니)으로 엽니다. 왼쪽 메뉴(일반·경보 기준·병상 구성·허브 연결·모듈·펌웨어 업데이트·프로그램 업데이트)를 골라 오른쪽에서 바꾸고, <span class="btn">설정 저장</span>은 한 번만 누르면 됩니다. 여기서 바꾸는 허브 URL은 <b>이 대시보드가</b> 허브에 붙는 주소이고, 모듈이 붙는 주소(4장)와는 다릅니다.</p>
 
 <h2 id="s2">2. 병원 이름·기준값·병상 구성</h2>
-<figure><img src="site-setup-img/12a.jpg" alt="전체 설정: 병원 이름과 심박·호흡 범위"><figcaption>그림 2. 전체 설정 → 심박·호흡 범위 탭</figcaption></figure>
+<figure><img src="site-setup-img/12a.jpg" alt="전체 설정 → 경보 기준"><figcaption>그림 2. 전체 설정 → 경보 기준: 심박·호흡 범위 (병원 이름은 일반 메뉴)</figcaption></figure>
 <table>
   <tr><th></th><th>할 일</th></tr>
-  <tr><td class="n"><span>1</span></td><td>위쪽 <b>모듈 Wi‑Fi</b>와 <b>모듈 허브 주소</b>는 3·4장에서 씁니다.</td></tr>
-  <tr><td class="n"><span>2</span></td><td><b>병원 이름</b>: 대시보드 상단 파란 띠에 나옵니다.</td></tr>
+  <tr><td class="n"><span>1</span></td><td><b>모듈</b> 메뉴의 <b>모듈 Wi‑Fi</b>와 <b>모듈 허브 주소</b>는 3·4장에서 씁니다.</td></tr>
+  <tr><td class="n"><span>2</span></td><td><b>일반</b> 메뉴의 <b>병원 이름</b>: 대시보드 상단 파란 띠에 나옵니다.</td></tr>
   <tr><td class="n"><span>3</span></td><td>심박·호흡 기준값은 병원과 정한 값이 있을 때만 바꿉니다. 바꾸지 않으면 기본값을 씁니다. 끝나면 <span class="btn">설정 저장</span>.</td></tr>
 </table>
-<figure><img src="site-setup-img/12c.jpg" alt="전체 설정: 층별 호실·침대"><figcaption>그림 3. 전체 설정 → 층별 호실·침대 탭</figcaption></figure>
+<figure><img src="site-setup-img/12c.jpg" alt="전체 설정 → 병상 구성"><figcaption>그림 3. 전체 설정 → 병상 구성: 층별 호실·침대</figcaption></figure>
 <p>층을 고르고 <b>호실 수</b>를 넣은 뒤, 호실마다 <b>침대 수</b>를 넣습니다. 모든 호실이 같으면 <b>호실당 침대 수</b>에 넣고 <span class="btn">이 층에 일괄 적용</span>을 누릅니다. 개수를 줄이면 뒤 번호부터 없어지니, 환자가 배정된 침대가 사라지지 않는지 확인하고 줄입니다. 저장하면 메인 화면에 그 층의 병상 카드가 생깁니다.</p>
 
 <h2 id="s3">3. 모듈 Wi‑Fi</h2>
 <p>모듈은 Wi‑Fi를 <b>최대 3개</b> 저장하고 1순위부터 차례로 시도합니다. 새 Wi‑Fi 목록은 <b>모듈이 지금 허브에 붙어 있을 때만</b> 보낼 수 있습니다. 그래서 현장 Wi‑Fi는 보통 사무실에서 미리 넣어 옵니다(이전 안내 3장). 현장에서는 이미 붙은 모듈의 목록을 정리하거나, 예비 Wi‑Fi를 추가할 때 씁니다.</p>
 
 <h3>3-1. 모든 모듈 상태 한 번에 보기</h3>
-<figure><img src="site-setup-img/13.jpg" alt="전체 설정 → 모듈 Wi‑Fi"><figcaption>그림 4. 전체 설정 → 모듈 Wi‑Fi</figcaption></figure>
+<figure><img src="site-setup-img/12f.jpg" alt="전체 설정 → 모듈 메뉴"><figcaption>그림 4. 전체 설정 → 모듈 메뉴: 여기서 모듈 Wi‑Fi·모듈 허브 주소 창을 엽니다</figcaption></figure>
+<figure><img src="site-setup-img/13.jpg" alt="모듈 Wi‑Fi 창"><figcaption>그림 4‑1. 모듈 Wi‑Fi 창</figcaption></figure>
 <table>
   <tr><th></th><th>보는 곳</th></tr>
   <tr><td class="n"><span>1</span></td><td><b>현재 Wi‑Fi</b>: 모듈이 지금 붙은 Wi‑Fi. "오프라인"이면 허브에 안 붙어 있습니다.</td></tr>
@@ -149,7 +150,7 @@
 
 <h2 id="s4">4. 모듈 허브 주소 (허브 IP가 바뀐 경우)</h2>
 <p>허브 PC IP를 그대로(예: <code>192.168.0.10</code>) 쓰면 <b>이 장은 건너뜁니다</b>. 허브 PC를 새 IP로 옮겨야 할 때만 씁니다.</p>
-<figure><img src="site-setup-img/14.jpg" alt="전체 설정 → 모듈 허브 주소"><figcaption>그림 7. 전체 설정 → 모듈 허브 주소</figcaption></figure>
+<figure><img src="site-setup-img/14.jpg" alt="전체 설정 → 모듈 메뉴 → 모듈 허브 주소"><figcaption>그림 7. 전체 설정 → 모듈 메뉴 → 모듈 허브 주소</figcaption></figure>
 <table>
   <tr><th></th><th>할 일</th></tr>
   <tr><td class="n"><span>1</span></td><td>옮길 모듈을 체크합니다. <b>현재 허브</b> 열에서 모듈이 지금 쓰는 주소를 봅니다.</td></tr>
@@ -195,7 +196,7 @@
 <h2 id="s7">7. 완료 체크리스트</h2>
 <ul class="check">
   <li>상단에 "실시간 수신"이 보인다 (허브 PC와 다른 대시보드 PC 모두)</li>
-  <li>전체 설정 → 모듈 Wi‑Fi에서 모든 모듈이 현장 Wi‑Fi, 신호 −70 dBm 이내, "적용됨"</li>
+  <li>전체 설정 → 모듈 메뉴 → 모듈 Wi‑Fi에서 모든 모듈이 현장 Wi‑Fi, 신호 −70 dBm 이내, "적용됨"</li>
   <li>허브 IP를 바꿨다면 모듈 허브 주소에서 모든 모듈이 새 주소로 "연결됨"</li>
   <li>모든 병상 카드에 모듈이 배정되어 있고, 사람이 누우면 재실·심박·호흡이 나온다</li>
   <li>모든 병상에서 빈방 학습 완료</li>
