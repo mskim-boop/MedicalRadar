@@ -2,6 +2,8 @@
 
 12월 7일 Garmin 심박 비교기를 재사용했다. 화면에서 HRS 시리얼과 Garmin BLE 장치를 명시적으로 선택하고 실시간 심박·차이·비교 통계를 본다. CSV, JSON, 그래프를 저장하며 대시보드/허브와 별도로 실행한다. [CHG-0016](reports/CHG-0016.md)
 
+2026-12-10 원격 PC에 동일 패키지를 배포하고 HRS-2026-0001(302-1) 및 Garmin HRM 200의 동시 수신과 비교 통계 갱신을 확인했다. [CHG-0017](reports/CHG-0017.md)
+
 ## medicalradar-com6-wifi-handoff-v0.1.0
 
 `wifiCode/`에 COM6 HRS Wi‑Fi 펌웨어와 PC I/Q 수신·표시 코드, TI 입력 복구와 검증 기록을 모았다. [CHG-0014](reports/CHG-0014.md)
