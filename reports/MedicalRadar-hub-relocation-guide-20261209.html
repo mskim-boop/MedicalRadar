@@ -124,7 +124,7 @@
 <table>
   <tr><th style="width:44px">단계</th><th>작업</th></tr>
   <tr><td class="id">1</td><td><b>새 장소 정보 받기</b>: 모듈용 SSID, Wi‑Fi 암호(문서에 적지 말고 따로 전달), 허브 PC 고정 IP·서브넷·게이트웨이, 대시보드 PC IP들. 방식 A/B 결정(2장).</td></tr>
-  <tr><td class="id">2</td><td><b>모듈 Wi‑Fi에 새 장소 Wi‑Fi 추가</b>: 허브 PC 대시보드 → <b>전체 설정 → 모듈 Wi‑Fi</b>(또는 호실 설정 → Wi‑Fi 설정). 모든 모듈을 선택하고 목록을 아래 순서로 저장합니다.
+  <tr><td class="id">2</td><td><b>모듈 Wi‑Fi에 새 장소 Wi‑Fi 추가</b>: 허브 PC 대시보드 → <b>전체 설정 → 모듈 메뉴 → 모듈 Wi‑Fi</b>(또는 호실 설정 → Wi‑Fi 설정). 모든 모듈을 선택하고 목록을 아래 순서로 저장합니다.
     <ol style="margin:6px 0 0">
       <li>1순위: <b>지금 사무실 Wi‑Fi</b> (그대로 둠)</li>
       <li>2순위: <b>새 장소 Wi‑Fi</b> (SSID 직접 입력 + 암호)</li>
@@ -173,11 +173,11 @@
   <tr><th style="width:44px">단계</th><th>작업</th></tr>
   <tr><td class="id">12</td><td><b>모듈 설치·전원</b>: 새 침대 위 천장에 설치하고 5 V 2 A 이상 어댑터로 전원을 넣습니다(PC USB 포트 전원은 Wi‑Fi 송신 때 전압이 떨어져 재시작할 수 있음).</td></tr>
   <tr><td class="id">13</td><td><b>연결 기다리기</b>: 모듈은 1순위(사무실 Wi‑Fi)를 20초 시도한 뒤 새 장소 Wi‑Fi로 넘어갑니다. 전원을 넣고 <b>1~2분 안에</b> 대시보드 병상 카드가 "실시간 수신"으로 바뀌어야 합니다.</td></tr>
-  <tr><td class="id">14</td><td><b>Wi‑Fi 상태 확인</b>: 전체 설정 → 모듈 Wi‑Fi에서 모듈마다 <b>사용 중인 Wi‑Fi = 새 장소 SSID</b>, 신호 세기 확인. 침대 천장 위치에서 −70 dBm보다 강해야 합니다. 약하면 AP 위치를 조정합니다.</td></tr>
+  <tr><td class="id">14</td><td><b>Wi‑Fi 상태 확인</b>: 전체 설정 → 모듈 메뉴 → 모듈 Wi‑Fi에서 모듈마다 <b>사용 중인 Wi‑Fi = 새 장소 SSID</b>, 신호 세기 확인. 침대 천장 위치에서 −70 dBm보다 강해야 합니다. 약하면 AP 위치를 조정합니다.</td></tr>
   <tr><td class="id">15</td><td><b>병상 배정</b>: 병실·병상 번호가 바뀌었으면 병상 톱니바퀴에서 모듈을 새 병상에 배정합니다.</td></tr>
   <tr><td class="id">16</td><td><b>설치값과 빈방 학습 다시</b>: 병상 톱니바퀴 → 배경 학습 탭에서 천장 높이·침대 배치를 새 방에 맞춰 <b>설치 저장</b>, 사람이 모두 나간 상태에서 <b>빈방 학습 시작</b>(준비 8초 + 기록 10초). 예전 방의 학습값으로는 재실·낙상 판정이 틀어집니다.</td></tr>
   <tr><td class="id">17</td><td><b>사무실 Wi‑Fi 정리 (선택)</b>: 모든 모듈이 안정적으로 붙은 뒤 모듈 Wi‑Fi 목록을 <b>1순위 새 장소 Wi‑Fi</b>(+ 있으면 예비 Wi‑Fi)로 다시 저장합니다. 재부팅 때마다 사무실 Wi‑Fi를 20초 찾느라 늦어지는 것을 없앱니다.</td></tr>
-  <tr><td class="id">18</td><td><b>다른 대시보드 PC</b>: 전체 설정 → 허브 주소를 <code>https://192.168.0.10:8770</code>(방식 B면 새 IP)로, <b>허브 접속 코드</b>에 허브 PC <code>C:\JCOMS\MedicalRadarHub\data\api-tls\dashboard-access-code.txt</code>의 한 줄을 넣어 저장하고 상단 "실시간 수신"을 확인합니다. 코드는 USB·원격 데스크톱 클립보드로만 옮깁니다. 허브 IP만 바뀌었으면 코드는 그대로 씁니다.</td></tr>
+  <tr><td class="id">18</td><td><b>다른 대시보드 PC</b>: 전체 설정 → 허브 연결에서 허브 주소를 <code>https://192.168.0.10:8770</code>(방식 B면 새 IP)로, <b>허브 접속 코드</b>에 허브 PC <code>C:\JCOMS\MedicalRadarHub\data\api-tls\dashboard-access-code.txt</code>의 한 줄을 넣어 저장하고 상단 "실시간 수신"을 확인합니다. 코드는 USB·원격 데스크톱 클립보드로만 옮깁니다. 허브 IP만 바뀌었으면 코드는 그대로 씁니다.</td></tr>
 </table>
 
 <!-- ===================================================== -->
