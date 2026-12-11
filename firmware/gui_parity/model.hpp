@@ -132,6 +132,7 @@ class Spatial {
     void accumulate_map(const IQ &);
     bool compute_local(uint32_t);
     bool select_echo(uint32_t, bool);
+    bool sharp_echo(int) const;
     bool standing(const uint8_t *, size_t) const;
     void floor_points(const uint8_t *, size_t, FloorReading &) const;
 
