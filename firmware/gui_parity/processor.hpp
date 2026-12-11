@@ -36,6 +36,7 @@ class Processor {
     uint32_t peak_history_bytes() const { return vitals->peak_history_bytes(); }
     void break_stream() { spatial->break_stream(); vitals->break_stream(); }
     void reset_spatial() { spatial->break_stream(); }
+    void soft_break() { spatial->soft_break(); vitals->soft_break(); }
     void restore_fall(uint8_t code) { spatial->restore_fall(code); }
     uint8_t fall_code() const { return spatial->fall_code(); }
     void reset_vitals(bool clear_metrics) {

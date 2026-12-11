@@ -12,6 +12,9 @@
 
 namespace hrs {
 constexpr int antennas = 12, bins = 34, first_bin = 4, window = 400;
+// Frame gaps (10 frames/s): occupancy survives up to max_kept_gap lost frames (30 s);
+// the vital-sign wave and one-minute averages bridge up to bridged_gap (3 s).
+constexpr uint32_t max_kept_gap = 300, bridged_gap = 30;
 constexpr double range_step = 0.09384014489020331;
 using Complex = std::complex<double>;
 using Beam = std::complex<float>;
@@ -105,6 +108,7 @@ class Spatial {
     int raw = -1, occ_count = 0, beam_count = 0, anchor = -1;
     bool have_motion = false, have_frame = false, has_map = false, previous_echo = false;
     bool local_echo = false, strong_anchor = false, occupied = false, has_height_since = false;
+    bool soft_broken = false;
     bool started = false;
     uint32_t last = 0, start = 0, height_since = 0, last_height = 0, anchor_frame = 0, local_frame = 0;
     double margin = 0, floor_power = 0;
@@ -144,6 +148,9 @@ class Spatial {
     void restore_fall(uint8_t code) { fall_latch.restore(code); }
     uint8_t fall_code() const { return fall_latch.code; }
     void break_stream();
+    // The hub saw a lost transport record. Decide at the next frame: a short frame gap is
+    // handled like any other gap (occupancy kept), a long or backwards one breaks the stream.
+    void soft_break() { soft_broken = true; }
 };
 struct Peak {
     double distance, hz, strength;
@@ -255,7 +262,7 @@ class Vitals {
     unsigned history_rows = 0, next_tail = 0;
     unsigned work_row = 0, work_block = 0;
     uint32_t raw_end = 0, raw_used = 0, peak_raw = 0, history_overruns = 0;
-    bool have_heat = false, occupied = false, have_last = false;
+    bool have_heat = false, occupied = false, have_last = false, soft_broken = false;
     uint32_t last_heat = 0, last = 0, since = 0, second = UINT32_MAX;
     Track hr, rr;
     Rates instantaneous, displayed;
@@ -292,6 +299,7 @@ class Vitals {
         displayed = {};
         second = UINT32_MAX;
     }
+    void soft_break() { soft_broken = true; }
 };
 bool breathing_peak(SpectrumWorkspace &, const Samples &phase, double &hz, double &strength);
 bool cardiac_peak(SpectrumWorkspace &, const Samples &phase, double breath, double &hz, double &strength);

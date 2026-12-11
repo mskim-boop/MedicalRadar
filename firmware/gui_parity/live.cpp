@@ -2,7 +2,8 @@
 // fed TI packets over stdin, answering with the firmware's BP2/BV2 line formats.
 //
 // stdin records: type(1) length(u32 LE) payload
-//   'P' TI packet   'G' stream gap (reset spatial + vitals, like a firmware overflow)
+//   'P' TI packet   'G' stream gap: the next frame number decides (a short gap keeps
+//       occupancy and vital signs, a long or backwards one resets spatial + vitals)
 //   'R' restore fall code (1 byte)   'A' FALL_ACK
 // stdout lines (no CRC; the gateway frames them): BP2,... / BV2,... / ACK,<result> / ERR,<text>
 #include "processor.hpp"
@@ -62,7 +63,8 @@ int main(int argc, char **argv) {
             VitalInput input;
             FloorReading floor;
             if (!monitor->decode_spatial(payload.data(), n, m, &input, &floor)) {
-                monitor->reset_spatial();
+                // A damaged packet is one lost frame: the next frame number decides.
+                monitor->soft_break();
                 std::printf("ERR,RADAR_BAD_FRAME\n");
                 break;
             }
@@ -78,8 +80,7 @@ int main(int argc, char **argv) {
             break;
         }
         case 'G':
-            monitor->reset_spatial();
-            monitor->reset_vitals(false);
+            monitor->soft_break();
             break;
         case 'R':
             if (n == 1 && payload[0] <= fall_cleared_manual) monitor->restore_fall(payload[0]);

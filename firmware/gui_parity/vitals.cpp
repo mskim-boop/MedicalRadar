@@ -578,10 +578,15 @@ void Vitals::update_wave(uint32_t f, const VitalInput *input) {
         return;
 
     HRS_TIME_START(append);
-    // Spatial resets its presence evidence on any input gap, so the live
-    // Processor never submits a missing interval as consecutively present.
-    if (have_heat && f - last_heat != 1)
-        clear_wave();
+    // A few lost Wi-Fi frames (a second or two) are padded with the current input so the
+    // 40-second wave and the one-minute averages continue; longer gaps start over.
+    if (have_heat && f - last_heat != 1) {
+        if (f - last_heat <= bridged_gap)
+            for (uint32_t k = 1; k < f - last_heat; ++k)
+                append(*input);
+        else
+            clear_wave();
+    }
     append(*input);
     last_heat = f;
     have_heat = true;
@@ -601,7 +606,13 @@ void Vitals::update_wave(uint32_t f, const VitalInput *input) {
 }
 
 Rates Vitals::step(uint32_t f, const VitalInput *input, int presence) {
-    bool interrupted = have_last && f - last > 10;
+    if (soft_broken) {
+        soft_broken = false;
+        if (!have_last || f - last - 1 >= max_kept_gap)
+            break_stream();
+    }
+    // Up to bridged_gap lost frames keep the one-minute averages; the wave is padded below.
+    bool interrupted = have_last && f - last > bridged_gap;
     last = f;
     have_last = true;
     if (presence != 1 || interrupted) {
