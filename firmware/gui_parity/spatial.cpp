@@ -382,10 +382,18 @@ FloorReading FloorTrace::add(double raw_db) {
 }
 
 SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points, size_t count) {
-    bool gap = !iq || (have_frame && frame - last != 1);
+    bool forced = false;
+    if (soft_broken) {
+        soft_broken = false;
+        if (!iq || !have_frame || frame - last - 1 >= max_kept_gap) {
+            forced = true;
+            hrs_power_reset(&alarm);
+        }
+    }
+    bool gap = forced || !iq || (have_frame && frame - last != 1);
     // A few lost Wi-Fi packets (up to 30 s) do not mean the person left: keep an occupied bed
     // occupied across the gap instead of restarting from "measuring" and then "empty".
-    const bool keep_occupied = gap && iq && have_frame && occupied && frame - last <= 300;
+    const bool keep_occupied = gap && iq && have_frame && occupied && frame - last <= max_kept_gap;
     if (gap) {
         floor_trace.reset();
         fall_latch.break_evidence();
