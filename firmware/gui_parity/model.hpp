@@ -214,7 +214,13 @@ struct HistoryStorage {
     static constexpr unsigned high_paths = high_rows * antennas, low_paths = paths - high_paths;
     static_assert(window % block_rows == 0, "evaluation must only read complete blocks");
     static constexpr unsigned blocks = window / block_rows, low_bytes = (low_paths + 3) / 4;
+#if defined(__XTENSA__) || defined(ESP_PLATFORM) || defined(ARDUINO)
     static constexpr unsigned raw_bytes = 81920;
+#else
+    // A PC hub engine is not short of memory. A strong, lively echo can need more than the
+    // module's 80 KiB for 40 s of compressed I/Q; an overrun restarts the vital-sign wave.
+    static constexpr unsigned raw_bytes = 327680;
+#endif
     // Rebalance 8 KiB into spare instruction-RAM space to accommodate the
     // two spectral contexts while keeping the same total history capacity.
     static constexpr unsigned iram_words = 17408, dram_words = raw_bytes / sizeof(uint32_t) - iram_words;
