@@ -589,7 +589,7 @@ def build_parser():
                    help="keep the modules' raw frames of the last N hours in <db dir>/raw (hours with a "
                         "suspected fall are kept until deleted by hand; 0 = no recording)")
     p.add_argument("--api-allow", default="",
-                   help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
+                   help="comma-separated IP addresses or CIDRs allowed to use the API (needed with --api-bind)")
     p.add_argument("--api-plain", action="store_true",
                    help="let other PCs use the API over plain HTTP without an access code (not recommended); "
                         "by default they need https:// and the code in <db dir>/api-tls/dashboard-access-code.txt")
