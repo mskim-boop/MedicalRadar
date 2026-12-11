@@ -5,6 +5,7 @@ GET  /api/devices                      modules with current installation, online
 GET  /api/beds                         beds with the module installed now (and its installation values)
 GET  /api/installations?serial=|label=&current=1   installation history (newest first)
 GET  /api/live                         latest 1 Hz row per module (bed label = "<room>-<bedNo>")
+GET  /m/                              read-only mobile dashboard and its bundled assets
 GET  /api/history?serial=|label=&from=&to=&limit=&step=1|60   (60: per-minute means)
                                        label: the bed's rows across module swaps (each row has its serial)
 GET  /api/events?serial=|label=&from=&to=&kind=&limit=
@@ -59,6 +60,7 @@ Times are local "YYYY-MM-DD HH:MM:SS".
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -448,6 +450,17 @@ class Api:
 
 
 LOOPBACK = {"127.0.0.1", "::1"}
+MOBILE_DIR = Path(__file__).with_name("mobile")
+MOBILE_ASSETS = {
+    "/m": ("index.html", "text/html; charset=utf-8"),
+    "/m/": ("index.html", "text/html; charset=utf-8"),
+    "/m/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/m/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/m/manifest.webmanifest": ("manifest.webmanifest", "application/manifest+json"),
+    "/m/icon.svg": ("icon.svg", "image/svg+xml"),
+    "/m/icon-192.png": ("icon-192.png", "image/png"),
+    "/m/icon-512.png": ("icon-512.png", "image/png"),
+}
 
 
 def save_firmware(directory, data, name):
@@ -464,15 +477,18 @@ def save_firmware(directory, data, name):
     return {"path": str(path), "sha256": sha, "size": len(data)}
 
 
-def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trust_loopback=True):
-    """JSON API. Callers other than this PC must be in [allow] (IP addresses).
+def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trust_loopback=True, *, read_only=False):
+    """JSON API. Callers other than this PC must be in [allow] (IP addresses or CIDRs).
 
     With [tls] (an ssl.SSLContext) and [token], the same port also speaks HTTPS, and callers from
     other PCs must use it and send "Authorization: Bearer <token>"; this PC may still use plain HTTP.
     [trust_loopback] False treats this PC like another one (tests).
+    [read_only] disables writes for the local preview fixture only (default API unchanged).
     """
-    allowed = LOOPBACK | {str(a) for a in allow}
-    if host not in LOOPBACK and not allow:
+    entries = tuple(map(str, allow))
+    allowed = LOOPBACK | {entry for entry in entries if "/" not in entry}
+    networks = tuple(ipaddress.ip_network(entry) for entry in entries if "/" in entry)
+    if host not in LOOPBACK and not entries:
         raise ValueError("listening beyond this PC needs --api-allow with the dashboard PCs' addresses")
     if (tls is None) != (token is None):
         raise ValueError("HTTPS needs both a certificate and an access token")
@@ -481,16 +497,18 @@ def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trus
         def log_message(self, *_):
             pass
 
-        def permitted(self):
+        def permitted(self, *, mobile=False):
             client = self.client_address[0].removeprefix("::ffff:")
-            if client not in allowed:
+            if client not in allowed and not any(ipaddress.ip_address(client) in net for net in networks):
                 self.send(403, {"error": f"{client} may not use this hub; add it to --api-allow"})
                 return False
-            if tls is None or (trust_loopback and client in LOOPBACK):
+            if (trust_loopback and client in LOOPBACK) or (tls is None and not mobile):
                 return True
             if not isinstance(self.connection, ssl.SSLSocket):
                 self.send(403, {"error": "use https:// with the hub access code"})
                 return False
+            if mobile:  # Only the public shell. The data API still needs the bearer header.
+                return True
             given = self.headers.get("Authorization", "").removeprefix("Bearer ").strip()
             if not hmac.compare_digest(given.encode(), token.encode()):
                 self.send(401, {"error": "wrong or missing hub access code"})
@@ -517,9 +535,13 @@ def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trus
                 self.send(500, {"error": str(error)})
 
         def do_GET(self):
+            url = urlparse(self.path)
+            if url.path == "/m" or url.path.startswith("/m/"):
+                if self.permitted(mobile=True):
+                    self.serve_mobile(url.path)
+                return
             if not self.permitted():
                 return
-            url = urlparse(self.path)
             if url.path == "/api/dashboard":
                 self.send(200, dashboard_store.latest(api.dashboard_dir))
                 return
@@ -547,7 +569,35 @@ def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trus
                 return
             self.handle_call(lambda: api.get(url.path, parse_qs(url.query)))
 
+        def serve_mobile(self, path):
+            asset = MOBILE_ASSETS.get(path)
+            if asset is None:
+                self.send(404, {"error": "not found"})
+                return
+            name, content_type = asset
+            try:
+                body = (MOBILE_DIR / name).read_bytes()
+            except FileNotFoundError:
+                self.send(404, {"error": "not found"})
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; "
+                             "style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; "
+                             "base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_POST(self):
+            if read_only:
+                self.close_connection = True
+                if self.permitted():
+                    self.send(405, {"error": "read-only preview"})
+                return
             url = urlparse(self.path)
             action = url.path.rsplit("/", 1)[-1]
             length = int(self.headers.get("Content-Length", 0) or 0)
