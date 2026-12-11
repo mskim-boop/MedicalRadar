@@ -128,6 +128,7 @@ class Spatial {
     FloorTrace floor_trace{};
     FallLatch fall_latch{};
     bool bed_motion() const;
+    bool bed_reflects() const;
     void classify(const IQ &);
     void accumulate_map(const IQ &);
     bool compute_local(uint32_t);

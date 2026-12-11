@@ -173,6 +173,12 @@ bool Spatial::bed_motion() const {
             return true;
     return false;
 }
+bool Spatial::bed_reflects() const {
+    for (size_t i = 0; i < p.raised.size; ++i)
+        if (raised[i].excess > 0)
+            return true;
+    return false;
+}
 bool Spatial::compute_local(uint32_t frame) {
     if (frame - local_frame != 5)
         support_count = 0;
@@ -377,6 +383,9 @@ FloorReading FloorTrace::add(double raw_db) {
 
 SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points, size_t count) {
     bool gap = !iq || (have_frame && frame - last != 1);
+    // A few lost Wi-Fi packets (up to 30 s) do not mean the person left: keep an occupied bed
+    // occupied across the gap instead of restarting from "measuring" and then "empty".
+    const bool keep_occupied = gap && iq && have_frame && occupied && frame - last <= 300;
     if (gap) {
         floor_trace.reset();
         fall_latch.break_evidence();
@@ -416,6 +425,10 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
     SpatialResult r;
     if (!available || gap) {
         occupied = started = has_height_since = false;
+        if (keep_occupied && available) {
+            occupied = true;
+            last_height = frame;
+        }
     }
     if (available) {
         if (!started) {
@@ -432,6 +445,17 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
             r.presence = occupied ? 1 : -1;
         } else {
             has_height_since = false;
+            // A person lying still can fade so far that the echo tests fail for minutes
+            // (HRS-2026-0003, 2026-12-11 15:18-15:43: room power at the empty-room level,
+            // 18 false floor falls on the person's own breathing). The bed still moves
+            // (bed range bins >= 6 dB above the empty room; an empty room stays below 1 dB)
+            // and still reflects above its baseline. Both are needed: after a fall beside the
+            // bed the bins still move but the bed cells drop to the baseline (Bandicam 3266),
+            // and an empty room keeps a static reflection without motion.
+            // Right after a kept gap the motion window is still refilling: wait for it.
+            const bool still_in_bed = occupied && (!have_motion || (bed_motion() && bed_reflects()));
+            if (still_in_bed)
+                last_height = frame;
             if (occupied && frame - last_height <= 30)
                 r.presence = 1;
             else {
