@@ -213,6 +213,23 @@ bool Spatial::compute_local(uint32_t frame) {
     return found;
 }
 
+// A person lying still on the bed reflects mostly from one cell: it is far above the empty room,
+// but only 6-7 of its neighbors reach 35% of it, so the GUI's 8-neighbor cluster test fails and
+// presence fell to empty every few seconds (HRS-2026-0003, 2026-12-11 lying test: 14 changes and
+// 2 false floor falls in 10 minutes). Accept such a peak when at least 6 neighbors reach 35% and
+// its neighborhood is 4x the empty-room baseline, the same power test the anchor fallback uses.
+bool Spatial::sharp_echo(int peak) const {
+    int count = 0;
+    double measured = 1, empty = 1;
+    for (size_t off = p.offsets[peak]; off < p.offsets[peak+1]; ++off) {
+        auto i = p.neighbors[off];
+        count += raised[i].excess >= .35 * raised[peak].excess;
+        measured += raised[i].power;
+        empty += p.baseline[p.raised[i]];
+    }
+    return count >= 6 && measured >= 4 * empty;
+}
+
 // Only the existence and anchor location of the echo enter the four output fields.
 bool Spatial::select_echo(uint32_t frame, bool strong) {
     if (!p.raised.size)
@@ -233,6 +250,12 @@ bool Spatial::select_echo(uint32_t frame, bool strong) {
         anchor = peak;
         anchor_frame = frame;
         strong_anchor = strong;
+        return true;
+    }
+    if (strong && sharp_echo(peak)) {
+        anchor = peak;
+        anchor_frame = frame;
+        strong_anchor = true;
         return true;
     }
     if (anchor < 0 || frame - anchor_frame > 30 || !(strong || strong_anchor))
