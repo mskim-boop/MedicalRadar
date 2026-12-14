@@ -179,6 +179,22 @@ bool Spatial::bed_reflects() const {
             return true;
     return false;
 }
+// Motion in range bins that hold floor cells but no bed cell: someone at floor level beside
+// the bed (a fall, getting up) rather than a sleeper.
+bool Spatial::floor_moves() const {
+    if (!have_motion)
+        return false;
+    std::array<bool, bins> bed{}, floor{};
+    for (size_t i = 0; i < p.raised.size; ++i)
+        bed[p.raised[i] / Profile::directions] = true;
+    for (size_t i = 0; i < p.floor.size; ++i)
+        if (p.floor[i] / Profile::directions < bins)
+            floor[p.floor[i] / Profile::directions] = true;
+    for (int b = 0; b < bins; ++b)
+        if (floor[b] && !bed[b] && motion[b] >= 3)
+            return true;
+    return false;
+}
 bool Spatial::compute_local(uint32_t frame) {
     if (frame - local_frame != 5)
         support_count = 0;
@@ -436,8 +452,16 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
         if (keep_occupied && available) {
             occupied = true;
             last_height = frame;
-        }
+        } else
+            recent_occupant = false;
     }
+    // The occupant of the last minute is still in bed while the bed moves and reflects and the
+    // floor beside it stays still (HRS-2026-0003, 2026-12-13/14 nights: presence fell to empty
+    // with the bed moving 10-20 dB and the floor quiet, and the floor monitor raised falls on
+    // the sleeper). A person on the floor moves the floor bins (2026-12-12 02:06: 6-9 dB).
+    const bool recent = recent_occupant && frame - last_occupied <= recent_occupant_frames;
+    const bool floor_still = !floor_moves();
+    const bool bed_alive = have_motion && bed_motion() && bed_reflects() && floor_still;
     if (available) {
         if (!started) {
             started = true;
@@ -449,7 +473,7 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
                 has_height_since = true;
             }
             last_height = frame;
-            occupied |= frame - height_since >= 30;
+            occupied |= frame - height_since >= 30 || (recent && bed_alive);
             r.presence = occupied ? 1 : -1;
         } else {
             has_height_since = false;
@@ -461,8 +485,17 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
             // bed the bins still move but the bed cells drop to the baseline (Bandicam 3266),
             // and an empty room keeps a static reflection without motion.
             // Right after a kept gap the motion window is still refilling: wait for it.
-            const bool still_in_bed = occupied && (!have_motion || (bed_motion() && bed_reflects()));
-            if (still_in_bed)
+            // A sleeper can also go still in every bin while the bed keeps reflecting: hold them
+            // for up to 30 s after the bed last moved, as long as the floor stays still.
+            // Getting up or falling moves the floor bins and ends the hold at once; someone who
+            // leaves without crossing the floor bins is reported empty at most 30 s later.
+            const bool still_sleeping = have_motion && bed_reflects() && floor_still &&
+                                        frame - last_bed_motion <= still_sleeper_frames;
+            const bool still_in_bed = occupied && (!have_motion || (bed_motion() && bed_reflects()) ||
+                                                   still_sleeping);
+            if (!occupied && recent && bed_alive)
+                occupied = true; // The same person stirring again: no "measuring" detour.
+            if (still_in_bed || (occupied && bed_alive))
                 last_height = frame;
             if (occupied && frame - last_height <= 30)
                 r.presence = 1;
@@ -471,6 +504,12 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
                 r.presence = frame - start < uint32_t(60 + (raw == 1 ? 5 : 0)) ? -1 : 0;
             }
         }
+    }
+    if (r.presence == 1) {
+        recent_occupant = true;
+        last_occupied = frame;
+        if (have_motion && bed_motion())
+            last_bed_motion = frame;
     }
     HrsPowerEvent e{};
     double db = updated && p.floor.size != 0 ? 10 * std::log10(1 + floor_power) : NAN;

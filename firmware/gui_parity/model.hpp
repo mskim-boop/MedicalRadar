@@ -111,6 +111,11 @@ class Spatial {
     bool soft_broken = false;
     bool started = false;
     uint32_t last = 0, start = 0, height_since = 0, last_height = 0, anchor_frame = 0, local_frame = 0;
+    // The last frame the bed was occupied (a stirring bed within a minute is the same occupant),
+    // and the last one its occupant moved it (a still sleeper is held 30 s past that).
+    static constexpr uint32_t recent_occupant_frames = 600, still_sleeper_frames = 300;
+    uint32_t last_occupied = 0, last_bed_motion = 0;
+    bool recent_occupant = false;
     double margin = 0, floor_power = 0;
     int16_t floor_shape_bp = -1, floor_excess_bp = -1, floor_hot_cells = -1;
     std::array<std::array<IQSample, bins * antennas>, 4> beam_history;
@@ -133,6 +138,7 @@ class Spatial {
     FallLatch fall_latch{};
     bool bed_motion() const;
     bool bed_reflects() const;
+    bool floor_moves() const;
     void classify(const IQ &);
     void accumulate_map(const IQ &);
     bool compute_local(uint32_t);
