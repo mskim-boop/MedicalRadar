@@ -43,7 +43,7 @@ SHOW_HOLD = 5.0          # a bed keeps its last state this long after its last f
 LINK_IDLE = 10.0         # a session ends after this long without any data from the module
 HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
 PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}
-CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "departure", 5: "manual"}
+CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "standing", 5: "manual"}
 
 
 class TlsStream:

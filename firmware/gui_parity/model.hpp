@@ -80,17 +80,36 @@ struct SpatialResult {
     uint8_t fall_code = 0;
     FloorReading floor;
 };
+// Code 4 was a departure clear that is no longer produced; it now means the person stood up.
+// Codes stay 0-5: the Wi-Fi module and the COM3 firmware accept only those in SET_FALL and NVS.
 enum FallCode : uint8_t { fall_normal = 0, fall_latched = 1, fall_cleared_presence = 2,
-                         fall_cleared_floor = 3, fall_cleared_departure_legacy = 4,
+                         fall_cleared_floor = 3, fall_cleared_standing = 4,
                          fall_cleared_manual = 5 };
 // Code survives stream resets. Evidence must be collected again after any unknown/gap.
+// A person seen standing within 12 s of the alert (3 frames) got up: getting out of bed reads
+// like a fall until they stand (HRS-2026-0003, 2026-12-14 15:18:06: standing 5.5 s later, back
+// in bed 33 s later). The alert itself is not delayed. A latch restored from storage has no
+// known start, so standing never clears it.
 struct FallLatch {
-    uint8_t code = fall_normal, quiet_maps = 0;
+    static constexpr uint8_t standing_window = 120, standing_needed = 3;
+    uint8_t code = fall_normal, quiet_maps = 0, since_event = standing_window, standing_frames = 0;
     void break_evidence() { quiet_maps = 0; }
-    void restore(uint8_t saved) { code = saved; break_evidence(); }
+    void restore(uint8_t saved) {
+        code = saved;
+        break_evidence();
+        since_event = standing_window;
+        standing_frames = 0;
+    }
     uint8_t update(bool event, int presence, const FloorReading &floor, bool map_updated) {
-        if (event) { restore(fall_latched); return code; }
+        if (event) { restore(fall_latched); since_event = 0; return code; }
         if (code != fall_latched) return code;
+        if (since_event < standing_window) {
+            ++since_event;
+            if (floor.standing && ++standing_frames == standing_needed) {
+                restore(fall_cleared_standing);
+                return code;
+            }
+        }
         if (presence == 1) restore(fall_cleared_presence); // Wait only for the GUI's own occupancy confirmation.
         else if (map_updated) {
             if (!floor.quiet_5s) break_evidence();

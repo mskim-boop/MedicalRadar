@@ -27,7 +27,8 @@ int main(int argc, char **argv) {
     const FloorReading unavailable;
     FloorReading quiet;
     quiet.quiet_5s = true;
-    quiet.standing = true;  // Point and spatial fields must not affect the product rule.
+    // Point fields other than standing must not affect the product rule; standing has its own
+    // test below.
     quiet.low_points = 9;
     quiet.below_points = 3;
     quiet.raw_cdb = 10000;
@@ -62,4 +63,23 @@ int main(int argc, char **argv) {
     assert(latch.update(true, 0, quiet, true) == fall_latched); // Repeat alarm resets evidence.
     for (int i = 0; i < 4; ++i) assert(latch.update(false, 0, quiet, true) == fall_latched);
     assert(latch.update(false, 0, quiet, true) == fall_cleared_floor);
+
+    // Standing up within 12 s of the alert clears it after 3 standing frames, without delaying
+    // the alert. Later, or after a restored latch, standing does not clear it.
+    FloorReading upright;
+    upright.standing = true;
+    assert(latch.update(true, 0, unavailable, true) == fall_latched);
+    assert(latch.update(false, 0, upright, false) == fall_latched);
+    assert(latch.update(false, -1, unavailable, false) == fall_latched);
+    assert(latch.update(false, 0, upright, false) == fall_latched);
+    assert(latch.update(false, 0, upright, false) == fall_cleared_standing);
+    assert(latch.update(true, 0, unavailable, true) == fall_latched);
+    for (int i = 0; i < FallLatch::standing_window; ++i)
+        assert(latch.update(false, 0, unavailable, false) == fall_latched);
+    for (int i = 0; i < 5; ++i) assert(latch.update(false, 0, upright, false) == fall_latched);
+    latch.restore(fall_latched);
+    for (int i = 0; i < 5; ++i) assert(latch.update(false, 0, upright, false) == fall_latched);
+    assert(latch.update(true, 0, unavailable, true) == fall_latched); // A new alert counts again.
+    for (int i = 0; i < 2; ++i) assert(latch.update(false, 0, upright, false) == fall_latched);
+    assert(latch.update(false, 0, upright, false) == fall_cleared_standing);
 }
