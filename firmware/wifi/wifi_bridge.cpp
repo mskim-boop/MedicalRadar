@@ -804,7 +804,10 @@ void sender(void *) {
         }
         hubSince = millis();
         tlsError.store(0);
-        client.setTimeout(3);
+        // A Wi-Fi stall of a few seconds must not end the session: frames that do not fit wait in
+        // the slots or are dropped (the hub sees a sequence gap), and the hub ends a silent session
+        // itself after 10 s (2026-12-14, HRS-2026-0003: ~30 reconnects in 10 minutes with 3 s).
+        client.setTimeout(10);
         uint8_t i;
         while (xQueueReceive(sendSlots, &i, 0) == pdTRUE) xQueueSend(freeSlots, &i, 0);
         session.fetch_add(1);  // odd: connected
