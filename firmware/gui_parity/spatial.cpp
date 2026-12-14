@@ -347,6 +347,42 @@ bool Spatial::standing(const uint8_t *points, size_t count) const {
     return false;
 }
 
+// A point 0.4-1 m above the floor over the bed (within 3.5 m, not a learned static cell):
+// someone lying or sitting on the bed. A person who fell is beside the bed, near the floor.
+// Points beside the bed are not used: furniture reflects there at every height, and a person
+// sitting on the floor after a fall looks like one sitting on a chair.
+bool Spatial::bed_point(const uint8_t *points, size_t count) const {
+    if (!p.ceiling)
+        return false;
+    const auto &a = p.bounds;
+    for (size_t i = 0; i < count; ++i) {
+        Point q;
+        std::memcpy(q.data(), points + i * sizeof(q), sizeof(q));
+        double dist = std::sqrt(double(q[0]) * q[0] + double(q[1]) * q[1] + double(q[2]) * q[2]);
+        if (dist > 3.5)
+            continue;
+        MaskKey key;
+        for (int k = 0; k < 3; ++k)
+            key[k] = int(std::floor(q[k] / .2f));
+        bool masked = false;
+        for (size_t j = 0; j < p.masked.size; ++j)
+            if (p.masked[j] == key) {
+                masked = true;
+                break;
+            }
+        if (masked)
+            continue;
+        Vec3 room = p.origin;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c)
+                room[r] += p.rotation[3 * r + c] * q[c];
+        if (room[0] >= a[0] && room[0] <= a[1] && room[1] >= a[2] && room[1] <= a[3] &&
+            room[2] >= .4 && room[2] <= 1)
+            return true;
+    }
+    return false;
+}
+
 void Spatial::floor_points(const uint8_t *points, size_t count, FloorReading &reading) const {
     const auto &bounds = p.bounds;
     for (size_t i = 0; i < count; ++i) {
@@ -523,7 +559,13 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
     }
     floor_points(points, count, r.floor);
     r.floor.standing = standing(points, count);
-    const bool floor_enabled = r.presence == 0 && !r.floor.standing;
+    // Someone on the bed: points 0.4-1 m over the bed in at least half of the last 3 s. The bed
+    // beam can read empty while the person lies there unseen (HRS-2026-0003, 2026-12-12 02:06:
+    // such points in 74-100% of frames, 2 false floor falls on their breathing). An empty room
+    // has them in under 3% of frames (2026-12-11 14:10-14:30).
+    on_bed_frames = (on_bed_frames << 1) | uint32_t(bed_point(points, count));
+    const bool someone_on_bed = __builtin_popcount(on_bed_frames & ((1u << 30) - 1)) >= 15;
+    const bool floor_enabled = r.presence == 0 && !r.floor.standing && !someone_on_bed;
     r.floor.monitor_empty = floor_enabled;
     r.fall = hrs_power_update(&alarm, frame, db, floor_enabled, 0, &e);
     r.fall_code = fall_latch.update(r.fall != 0, gap || !available ? -1 : r.presence,
