@@ -39,7 +39,7 @@ from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, 
 # (HRS-2026-0003, 2026-12-12/14: 37 receive holes over 2 s and ~30 reconnects in 10 minutes
 # while the engine kept the bed occupied). Keep showing the bed through a stall, and keep the
 # session open, instead of flashing 측정 대기.
-SHOW_HOLD = 8.0          # a bed keeps its last state this long after its last frame
+SHOW_HOLD = 5.0          # a bed keeps its last state this long after its last frame
 LINK_IDLE = 10.0         # a session ends after this long without any data from the module
 HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
 PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}

@@ -155,9 +155,9 @@ class HubTest(unittest.TestCase):
         self.assertEqual(len(self.store.rows), count)
 
     def test_wifi_stall_keeps_the_session_and_the_bed(self):
-        # 5 s without data: more than the old 3 s read timeout, less than LINK_IDLE and the
-        # 8 s SHOW_HOLD. The session stays open and the bed keeps its row the whole time.
-        m = FakeModule(self.port, self.key, "HRS-2026-0003", self.occupied[:200], stall=(100, 5))
+        # 4 s without data: more than the old 3 s read timeout, less than LINK_IDLE and the
+        # 5 s SHOW_HOLD. The session stays open and the bed keeps its row the whole time.
+        m = FakeModule(self.port, self.key, "HRS-2026-0003", self.occupied[:200], stall=(100, 4))
         m.start()
         time.sleep(2.5)
         start = len([e for e in self.store.events if e[0] == "HRS-2026-0003"])
@@ -167,7 +167,7 @@ class HubTest(unittest.TestCase):
             time.sleep(0.25)
         kinds = [k for s, k, _ in self.store.events[start:] if s == "HRS-2026-0003"]
         self.assertNotIn("disconnected", kinds[:-1] if kinds and kinds[-1] == "disconnected" else kinds)
-        self.assertGreater(len(seen), 16)   # the stall happened while we watched
+        self.assertGreater(len(seen), 12)   # the stall happened while we watched
         self.assertTrue(all(seen), seen)
         self.assertEqual(self.hub.devices["HRS-2026-0003"].gaps, 0)
 
