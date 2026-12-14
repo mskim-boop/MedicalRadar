@@ -57,6 +57,14 @@ class TlsStream:
     def __init__(self, tls, idle):
         self.tls, self.idle, self.lock, self.buffer = tls, idle, threading.Lock(), bytearray()
         self.quiet_until = 0.0   # monotonic time until which silence is expected (Wi-Fi scan)
+        self.ended = threading.Event()   # set when the session reading this stream has cleaned up
+
+    def abort(self):
+        """End the session from another thread: its reader sees the connection close."""
+        try:
+            socket.socket.shutdown(self.tls, socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _recv(self):
         self.tls.setblocking(False)
@@ -405,6 +413,15 @@ class Hub:
         serial, fields = self.hello(stream)
         dev = self.device(serial)
         with dev.send_lock:
+            old = dev.tls
+        if old is not None and fields.get("mac") and fields.get("mac") == dev.mac:
+            # The same module reconnects while its old session still waits out LINK_IDLE (the module
+            # gave up on a stalled link first). Without this the module is refused for up to 10 s
+            # at every reconnect (2026-12-14 13:21-13:36: 180 refusals, 측정 대기 for minutes).
+            print(f"{serial} reconnected from {address}; ending its previous session", flush=True)
+            old.abort()
+            old.ended.wait(HELLO_TIMEOUT)
+        with dev.send_lock:
             if dev.tls is not None:
                 raise RuntimeError(f"{serial} is already connected from {dev.address}; check duplicate serials")
             dev.tls, dev.address, dev.mac = stream, address, fields.get("mac")
@@ -483,6 +500,7 @@ class Hub:
                 dev.ota.on_closed()
             if (job := dev.learn) is not None:
                 job.on_closed()
+            stream.ended.set()
 
     def listen(self, bind, port, key):
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

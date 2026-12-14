@@ -42,8 +42,9 @@ def packets(path):
 
 
 class FakeModule(threading.Thread):
-    def __init__(self, port, key, serial, frames, fps=50, fall=0, stall=None):
+    def __init__(self, port, key, serial, frames, fps=50, fall=0, stall=None, mac=None):
         super().__init__(daemon=True)
+        self.mac = mac
         self.port, self.key, self.serial, self.frames, self.fps, self.fall = port, key, serial, frames, fps, fall
         self.stall = stall  # (frame index, seconds): stop sending like a Wi-Fi stall, then go on
         self.commands = []
@@ -71,7 +72,7 @@ class FakeModule(threading.Thread):
                     self.commands.append(line.decode())
                     if line == b"C:serialStatus":
                         reply = (f"serialStatus\r\nserial={self.serial} provisional=0 time=host fall={self.fall} "
-                                 f"mac=000000{i:06X}\nDone\nmmwDemo:/>\n").encode()
+                                 f"mac={self.mac or f'000000{i:06X}'}\nDone\nmmwDemo:/>\n").encode()
                         tls.sendall(record(1, reply, seq))
                         seq += 1
                 try:
@@ -171,11 +172,30 @@ class HubTest(unittest.TestCase):
         self.assertTrue(all(seen), seen)
         self.assertEqual(self.hub.devices["HRS-2026-0003"].gaps, 0)
 
+    def test_same_module_reconnect_replaces_its_stalled_session(self):
+        # The module gives up on a stalled link and connects again while the hub still holds the old
+        # session (LINK_IDLE). The same module (same MAC) takes over at once; the bed stays shown.
+        a = FakeModule(self.port, self.key, "HRS-2026-0011", self.occupied[:60], mac="0000000000C3",
+                       stall=(50, 8))
+        a.start()
+        time.sleep(1.5)
+        b = FakeModule(self.port, self.key, "HRS-2026-0011", self.occupied[:150], mac="0000000000C3")
+        b.start()
+        seen = []
+        while not b.closed.is_set():
+            seen.append(self.hub.devices["HRS-2026-0011"].online())
+            time.sleep(0.25)
+        a.closed.wait(15)
+        dev = self.hub.devices["HRS-2026-0011"]
+        self.assertEqual(dev.sessions, 2)
+        self.assertTrue(all(seen), seen)
+        self.assertGreaterEqual(dev.frames, 50 + 120)   # b's frames before the hello are not counted
+
     def test_duplicate_serial_rejected(self):
-        a = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20)
+        a = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20, mac="0000000000A1")
         a.start()
         time.sleep(1)
-        b = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20)
+        b = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20, mac="0000000000B2")
         b.start()
         b.closed.wait(15)
         a.closed.wait(15)
