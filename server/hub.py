@@ -35,7 +35,12 @@ from hub_store import DEFAULT_DB, Store, hrp2_sha  # noqa: E402
 from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, LOCAL_PORT,  # noqa: E402
                           VITALS_HOLD, crc_line, key_bytes, read_record, record)
 
-FRAME_TIMEOUT = 2.0      # radar runs at 10 frames/s
+# The radar runs at 10 frames/s. Wi-Fi stalls of a few seconds are common on site
+# (HRS-2026-0003, 2026-12-12/14: 37 receive holes over 2 s and ~30 reconnects in 10 minutes
+# while the engine kept the bed occupied). Keep showing the bed through a stall, and keep the
+# session open, instead of flashing 측정 대기.
+SHOW_HOLD = 8.0          # a bed keeps its last state this long after its last frame
+LINK_IDLE = 10.0         # a session ends after this long without any data from the module
 HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
 PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}
 CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "departure", 5: "manual"}
@@ -180,11 +185,12 @@ class Device:
 
     # ---- live state ----
     def online(self, now=None):
-        return self.tls is not None and (now or time.monotonic()) - self.last_frame_at <= FRAME_TIMEOUT
+        """Frames arrived within SHOW_HOLD (also across a reconnect in progress)."""
+        return self.last_frame_at > 0 and (now or time.monotonic()) - self.last_frame_at <= SHOW_HOLD
 
     def summary(self, now, wall):
-        """The SUM1 row (same rules as the USB firmware), or None while no frames arrive."""
-        if now - self.last_frame_at > FRAME_TIMEOUT:
+        """The SUM1 row (same rules as the USB firmware), or None once no frames arrived for SHOW_HOLD."""
+        if not self.online(now):
             return None
         empty = self.presence == 0
         heart = self.heart / 10 if not empty and self.heart and now - self.heart_at <= VITALS_HOLD else None
@@ -395,7 +401,7 @@ class Hub:
         raise TimeoutError("no serialStatus")
 
     def session(self, tls, address):
-        stream = TlsStream(tls, FRAME_TIMEOUT + 1)
+        stream = TlsStream(tls, LINK_IDLE)
         serial, fields = self.hello(stream)
         dev = self.device(serial)
         with dev.send_lock:
@@ -470,7 +476,8 @@ class Hub:
             dev.engine_send(b"G")
             if self.recorder is not None:
                 self.recorder.gap(dev, "disconnected")
-            dev.presence, dev.heart, dev.breath = -1, None, None
+            # The bed keeps its state for SHOW_HOLD: a quick reconnect continues where it left off
+            # (the engine bridges the gap); a longer silence ends the row in summary().
             self.event(dev, "disconnected", address)
             if dev.ota is not None:
                 dev.ota.on_closed()
@@ -489,7 +496,7 @@ class Hub:
                 threading.Thread(target=self.accept, args=(context, connection, address[0]), daemon=True).start()
 
     def accept(self, context, connection, address):
-        connection.settimeout(FRAME_TIMEOUT + 1)
+        connection.settimeout(HELLO_TIMEOUT)
         try:
             tls = context.wrap_socket(connection, server_side=True)
         except (ssl.SSLError, OSError) as error:

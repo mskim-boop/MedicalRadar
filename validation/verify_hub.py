@@ -42,9 +42,10 @@ def packets(path):
 
 
 class FakeModule(threading.Thread):
-    def __init__(self, port, key, serial, frames, fps=50, fall=0):
+    def __init__(self, port, key, serial, frames, fps=50, fall=0, stall=None):
         super().__init__(daemon=True)
         self.port, self.key, self.serial, self.frames, self.fps, self.fall = port, key, serial, frames, fps, fall
+        self.stall = stall  # (frame index, seconds): stop sending like a Wi-Fi stall, then go on
         self.commands = []
         self.closed = threading.Event()
 
@@ -79,6 +80,8 @@ class FakeModule(threading.Thread):
                     break
                 seq += 1
                 time.sleep(1 / self.fps)
+                if self.stall and i == self.stall[0]:
+                    time.sleep(self.stall[1])
         self.closed.set()
 
 
@@ -145,10 +148,28 @@ class HubTest(unittest.TestCase):
         b_cmds = next(m for m in (a, b) if m.serial == "HRS-2026-0002").commands
         self.assertIn("C:SET_FALL 1", b_cmds)  # latch mirrored into that module only
         self.assertNotIn("C:SET_FALL 1", a.commands)
-        # no frames, no rows: nothing after both modules stopped
+        # a stopped module keeps its row for SHOW_HOLD (a Wi-Fi stall), then no frames, no rows
+        time.sleep(max(0, hubmod.SHOW_HOLD - 4) + 1)
         count = len(self.store.rows)
         time.sleep(2.5)
         self.assertEqual(len(self.store.rows), count)
+
+    def test_wifi_stall_keeps_the_session_and_the_bed(self):
+        # 5 s without data: more than the old 3 s read timeout, less than LINK_IDLE and the
+        # 8 s SHOW_HOLD. The session stays open and the bed keeps its row the whole time.
+        m = FakeModule(self.port, self.key, "HRS-2026-0003", self.occupied[:200], stall=(100, 5))
+        m.start()
+        time.sleep(2.5)
+        start = len([e for e in self.store.events if e[0] == "HRS-2026-0003"])
+        seen = []
+        while not m.closed.is_set():
+            seen.append(self.hub.devices["HRS-2026-0003"].online())
+            time.sleep(0.25)
+        kinds = [k for s, k, _ in self.store.events[start:] if s == "HRS-2026-0003"]
+        self.assertNotIn("disconnected", kinds[:-1] if kinds and kinds[-1] == "disconnected" else kinds)
+        self.assertGreater(len(seen), 16)   # the stall happened while we watched
+        self.assertTrue(all(seen), seen)
+        self.assertEqual(self.hub.devices["HRS-2026-0003"].gaps, 0)
 
     def test_duplicate_serial_rejected(self):
         a = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20)
@@ -251,8 +272,14 @@ class StoreApiTest(ApiHarness):
         self.assertTrue(any(r["fall"] for r in minutes["rows"]))
         self.assertTrue(all(r["ts"].endswith(":00") for r in minutes["rows"]))
         self.assertEqual(self.call("/api/history?label=302-1&step=5")[0], 400)
-        live = {r["serial"]: r for r in self.call("/api/live")[1]}
-        self.assertFalse(live["HRS-2026-0001"]["online"])   # stopped modules show offline, no stale values
+        # stopped modules show offline, with no stale values, once SHOW_HOLD has passed
+        deadline = time.monotonic() + hubmod.SHOW_HOLD + 3
+        while True:
+            live = {r["serial"]: r for r in self.call("/api/live")[1]}
+            if not live["HRS-2026-0001"]["online"] or time.monotonic() > deadline:
+                break
+            time.sleep(0.5)
+        self.assertFalse(live["HRS-2026-0001"]["online"])
         self.assertIsNone(live["HRS-2026-0001"]["heart"])
 
 
