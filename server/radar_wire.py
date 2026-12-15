@@ -3,12 +3,17 @@ from collections import OrderedDict
 import re
 import zlib
 
+try:
+    import serials
+except ImportError:          # imported as server.radar_wire
+    from server import serials
+
 FALL_CLEAR_REASONS = {0: None, 1: "presence", 2: "floor_quiet", 3: "floor_departure", 4: "manual"}
 
 
 SUMMARY_FIELDS = ("date", "time", "serial", "presence", "heart_bpm", "respiration_per_min", "fall")
 SUMMARY_COLUMNS = ("날짜", "시간", "시리얼", "재실", "심박", "호흡", "낙상")
-SERIAL_PATTERN = re.compile(r"^HRS-(\d{4}-\d{4}|[0-9A-F]{6})$")
+SERIAL_PATTERN = serials.PATTERN
 
 
 def summary(body):

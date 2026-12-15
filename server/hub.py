@@ -29,6 +29,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import serials  # noqa: E402
 from hub_api import Api, serve  # noqa: E402
 from hub_ota import OtaJob, check_image  # noqa: E402
 from hub_store import DEFAULT_DB, Store, hrp2_sha  # noqa: E402
@@ -237,9 +238,10 @@ class Hub:
         self.recorder = recorder  # hub_record.Recorder: rolling raw frames for replaying alarms
         self.profiles = Path(profiles) if profiles else None
         self.default_profile = Path(default_profile) if default_profile else None
-        self.legacy_serial = legacy_serial
+        self.legacy_serial = serials.canonical(legacy_serial)
         self.store = store
         self.lock = threading.Lock()
+        self.rename_files()
         self.devices = {}
         self.latest = {}          # serial -> last 1 Hz summary row
         self.clients = []
@@ -252,6 +254,18 @@ class Hub:
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
 
     # ---- devices ----
+    def rename_files(self):
+        """Profiles DIR/HRS-*.hrp2 and raw recordings raw/HRS-* take the module's JCC name (serials.py), once."""
+        moves = []
+        if self.profiles and self.profiles.is_dir():
+            moves += [(f, f.with_name(serials.canonical(f.stem) + f.suffix)) for f in self.profiles.glob("HRS-*.hrp2")]
+        if self.recorder is not None and self.recorder.root.is_dir():
+            moves += [(d, d.with_name(serials.canonical(d.name))) for d in self.recorder.root.glob("HRS-*") if d.is_dir()]
+        for old, new in moves:
+            if not new.exists():
+                old.rename(new)
+                print(f"renamed {old} -> {new.name}", flush=True)
+
     def profile_for(self, serial):
         """HRP2 for a module: its installation's profile in the DB, else DIR/<serial>.hrp2, else the default."""
         found = self.store.installation_profile(serial) if hasattr(self.store, "installation_profile") else None
@@ -424,7 +438,7 @@ class Hub:
                 text = payload.decode("ascii", errors="replace")
                 fields = dict(p.split("=", 1) for p in text.split() if "=" in p)
                 if fields.get("serial"):
-                    return fields["serial"], fields
+                    return serials.canonical(fields["serial"]), fields
         raise TimeoutError("no serialStatus")
 
     def session(self, tls, address):
@@ -463,6 +477,8 @@ class Hub:
         if self.store:
             self.store.device_seen(serial, dev.mac, address, str(dev.profile), dev.profile_sha, dev.profile_data)
         self.event(dev, "connected", address)
+        if serials.old(fields["serial"]) and serials.numbered(serial) and fields.get("provisional") == "0":
+            dev.command(f"C:SET_SERIAL {serial}")    # store the JCC number in the module (firmware that takes it)
         if dev.ota is not None:
             dev.ota.on_hello(fields)
         dev.command("C:WIFI_STATUS")      # Wi-Fi list and signal; the hub may bring the list up to date
@@ -506,6 +522,13 @@ class Hub:
                     self.wifi.on_status(dev, payload)
                 elif channel == 1 and payload.startswith(b"WIFI_NETS"):
                     self.wifi.on_reply(dev, payload)
+                elif channel == 1 and payload.startswith(b"SET_SERIAL"):
+                    lines = payload.decode("ascii", errors="replace").splitlines()
+                    if "Done" in lines:
+                        dev.fields = {**dev.fields, "serial": serial}
+                        self.event(dev, "serial_stored", f"{fields['serial']} -> {serial}")
+                    else:
+                        self.event(dev, "serial_store_refused", " ".join(lines[1:2]) or "no reply")
                 elif channel == 1 and payload.startswith(b"HUB_ADDR"):
                     self.wifi.on_hub_reply(dev, payload)
                 elif channel == 0 and payload.startswith(b"WIFI_NETS_CONFIRMED"):
@@ -536,7 +559,7 @@ class Hub:
         context.set_ciphers(CIPHER)
         context.set_psk_server_callback(lambda identity: key if identity == IDENTITY else b"")
         with socket.create_server((bind, port)) as server:
-            print(f"HRS hub listening {bind}:{port}", flush=True)
+            print(f"JcomsCare hub listening {bind}:{port}", flush=True)
             while True:
                 connection, address = server.accept()
                 threading.Thread(target=self.accept, args=(context, connection, address[0]), daemon=True).start()

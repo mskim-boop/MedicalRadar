@@ -607,8 +607,10 @@ void saveFall(Measurement &m) {
         monitor->restore_fall(fall_latched);
     }
 }
+// Numbered modules are JCC-<year>-<number>; HRS-... numbers stored before 2026-12-15 still load,
+// and the hub then stores the JCC number with C:SET_SERIAL.
 bool validSerial(const char *s) {
-    if (strlen(s) != 13 || strncmp(s, "HRS-", 4) || s[8] != '-') return false;
+    if (strlen(s) != 13 || (strncmp(s, "JCC-", 4) && strncmp(s, "HRS-", 4)) || s[8] != '-') return false;
     for (int i : {4, 5, 6, 7, 9, 10, 11, 12})
         if (s[i] < '0' || s[i] > '9') return false;
     return true;
@@ -626,7 +628,7 @@ void loadSerial() {
         serialProvisional = false;
     } else {
         const uint64_t mac = ESP.getEfuseMac();
-        snprintf(serialNo, sizeof(serialNo), "HRS-%02X%02X%02X", unsigned((mac >> 24) & 0xff),
+        snprintf(serialNo, sizeof(serialNo), "JCC-%02X%02X%02X", unsigned((mac >> 24) & 0xff),
                  unsigned((mac >> 32) & 0xff), unsigned((mac >> 40) & 0xff));
         serialProvisional = true;
     }

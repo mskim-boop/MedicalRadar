@@ -1,4 +1,4 @@
-' MedicalRadar hub: start start-hub.bat with no window (Startup shortcut runs this).
+' JcomsCare hub: start start-hub.bat with no window (Startup shortcut runs this).
 Set sh = CreateObject("WScript.Shell")
 folder = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName)
 sh.CurrentDirectory = folder

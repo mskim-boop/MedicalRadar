@@ -72,12 +72,13 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 import dashboard_store
+import serials
 from hub_learn import GEOMETRY, geometry_of
 from hub_wifi import check_hub_address, check_networks, merge_passwords, module_view, new_id, probe, public
 from hub_ota import SLOT_BYTES, check_image
 from hub_store import FIELDS, MOUNTS, hrp2_sha
 
-SERIAL = re.compile(r"^HRS-(\d{4}-\d{4}|[0-9A-F]{6})$")
+SERIAL = serials.PATTERN
 TIME = re.compile(r"^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}(:\d{2})?)?$")
 LABEL = re.compile(r"^(\d{3,4})-(\d{1,2})$")
 HISTORY_LIMIT = 7 * 86400
@@ -104,11 +105,27 @@ def installation(row, prefix=""):
     return out
 
 
+def canonical_query(query):
+    """Old HRS-... serials in ?serial= mean the JCC-... module (serials.py)."""
+    if "serial" in query:
+        query["serial"] = [serials.canonical(s) for s in query["serial"]]
+    return query
+
+
+def canonical_body(body):
+    if isinstance(body, dict):
+        if isinstance(body.get("serial"), str):
+            body["serial"] = serials.canonical(body["serial"])
+        if isinstance(body.get("serials"), list):
+            body["serials"] = [serials.canonical(s) for s in body["serials"]]
+    return body
+
+
 def serial_of(body):
     serial = str(body.get("serial", ""))
     if not SERIAL.match(serial):
-        raise ValueError("serial must look like HRS-2026-0001")
-    return serial
+        raise ValueError(f"serial must look like {serials.EXAMPLE}")
+    return serials.canonical(serial)
 
 
 def bed_of(body):
@@ -527,7 +544,7 @@ def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trus
             if url.path in ("/api/record/file", "/api/dashboard/file"):
                 try:
                     path = (dashboard_store.latest_file(api.dashboard_dir) if url.path == "/api/dashboard/file"
-                            else api.record_file(parse_qs(url.query)))
+                            else api.record_file(canonical_query(parse_qs(url.query))))
                 except LookupError as error:
                     self.send(404, {"error": str(error)})
                     return
@@ -546,7 +563,7 @@ def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trus
                         self.wfile.write(chunk)
                         left -= len(chunk)
                 return
-            self.handle_call(lambda: api.get(url.path, parse_qs(url.query)))
+            self.handle_call(lambda: api.get(url.path, canonical_query(parse_qs(url.query))))
 
         def do_POST(self):
             url = urlparse(self.path)
@@ -581,7 +598,7 @@ def serve(api, port=8770, host="127.0.0.1", allow=(), tls=None, token=None, trus
                     not self.headers.get("Content-Type", "").startswith("application/json")):
                 self.send(403, {"error": "missing X-MedicalRadar-Action or JSON content type"})
                 return
-            self.handle_call(lambda: api.post(url.path, json.loads(body or b"{}")))
+            self.handle_call(lambda: api.post(url.path, canonical_body(json.loads(body or b"{}"))))
 
     class Server(ThreadingHTTPServer):
         def finish_request(self, request, client_address):

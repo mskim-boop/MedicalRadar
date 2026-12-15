@@ -1,4 +1,4 @@
-"""Builds MedicalRadar-Setup-<version>.exe: hub (embedded Python, engine, server) + dashboard in one installer.
+"""Builds JcomsCare-Setup-<version>.exe: hub (embedded Python, engine, server) + dashboard in one installer.
 
   python -B installer/build_installer.py [--python DIR] [--dashboard-tag dashboard-xxxxxxx] [--out DIR]
 
@@ -106,12 +106,12 @@ def main():
     stage.mkdir(parents=True)
     engine = stage_hub(stage, args.python)
     tag = stage_dashboard(stage, args.dashboard_tag, ROOT / "build" / "installer-dashboard")
-    (stage / "BUILD.txt").write_text(f"MedicalRadar {version}\nhub {head}{' (local changes)' if dirty else ''}\n"
+    (stage / "BUILD.txt").write_text(f"JcomsCare {version}\nhub {head}{' (local changes)' if dirty else ''}\n"
                                      f"engine sha256 {engine}\ndashboard {tag}\n", encoding="utf-8")
     args.out.mkdir(parents=True, exist_ok=True)
     run(ISCC, "/Q", f"/DStage={stage}", f"/DAppVersion={version}", f"/O{args.out}", *(["/DTestBuild"] if args.test else []),
-        ROOT / "installer" / "MedicalRadar.iss")
-    setup = args.out / f"MedicalRadar-Setup-{version}{'-TEST-no-hub-start' if args.test else ''}.exe"
+        ROOT / "installer" / "JcomsCare.iss")
+    setup = args.out / f"JcomsCare-Setup-{version}{'-TEST-no-hub-start' if args.test else ''}.exe"
     print(f"\n{setup}  {setup.stat().st_size / 1e6:.1f} MB\nsha256 {hashlib.sha256(setup.read_bytes()).hexdigest()}")
 
 

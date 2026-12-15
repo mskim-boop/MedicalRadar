@@ -1,5 +1,5 @@
 ﻿param([ValidateSet('stop', 'start')][string]$Action, [string]$HubDir = $PSScriptRoot)
-# MedicalRadar hub: stop or start the one hidden hub (start-hub-hidden.vbs runs it at sign-in).
+# JcomsCare hub: stop or start the one hidden hub (start-hub-hidden.vbs runs it at sign-in).
 $ErrorActionPreference = 'Stop'
 $HubDir = (Resolve-Path $HubDir).Path
 $bat = Join-Path $HubDir 'start-hub.bat'

@@ -1,4 +1,4 @@
-﻿; MedicalRadar: hub + dashboard in one installer. Built by installer/build_installer.py
+﻿; JcomsCare: hub + dashboard in one installer. Built by installer/build_installer.py
 ; (ISCC /DStage=<staged files> /DAppVersion=<version>).
 #ifndef Stage
   #error Build with installer/build_installer.py
@@ -6,12 +6,12 @@
 
 [Setup]
 AppId={{6D3C2A57-0E4B-4F2B-9B8C-2E7B1A6F4D21}
-AppName=MedicalRadar
+AppName=JcomsCare
 AppVersion={#AppVersion}
-AppVerName=MedicalRadar {#AppVersion}
+AppVerName=JcomsCare {#AppVersion}
 AppPublisher=JCOMS
-DefaultDirName=C:\JCOMS\MedicalRadar
-DefaultGroupName=MedicalRadar
+DefaultDirName=C:\JCOMS\JcomsCare
+DefaultGroupName=JcomsCare
 DisableProgramGroupPage=yes
 PrivilegesRequired=admin
 ; /CURRENTUSER installs without firewall rules (only for testing the installer itself)
@@ -20,15 +20,17 @@ UsedUserAreasWarning=no
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 #ifdef TestBuild
-OutputBaseFilename=MedicalRadar-Setup-{#AppVersion}-TEST-no-hub-start
+OutputBaseFilename=JcomsCare-Setup-{#AppVersion}-TEST-no-hub-start
 #else
-OutputBaseFilename=MedicalRadar-Setup-{#AppVersion}
+OutputBaseFilename=JcomsCare-Setup-{#AppVersion}
 #endif
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\dashboard\rhc_monitor_v2.exe
-UninstallDisplayName=MedicalRadar (허브 + 대시보드)
+UninstallDisplayName=JcomsCare (허브 + 대시보드)
+SetupIconFile=jcomscare.ico
+WizardSmallImageFile=wizard-small.bmp
 CloseApplications=yes
 RestartApplications=no
 
@@ -49,14 +51,14 @@ Source: "{#Stage}\dashboard\*"; DestDir: "{app}\dashboard"; Flags: recursesubdir
 Source: "{#Stage}\BUILD.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
-Name: "{autodesktop}\MedicalRadar 대시보드"; Filename: "{app}\dashboard\rhc_monitor_v2.exe"; WorkingDir: "{app}\dashboard"
-Name: "{group}\MedicalRadar 대시보드"; Filename: "{app}\dashboard\rhc_monitor_v2.exe"; WorkingDir: "{app}\dashboard"
+Name: "{autodesktop}\JcomsCare 대시보드"; Filename: "{app}\dashboard\rhc_monitor_v2.exe"; WorkingDir: "{app}\dashboard"
+Name: "{group}\JcomsCare 대시보드"; Filename: "{app}\dashboard\rhc_monitor_v2.exe"; WorkingDir: "{app}\dashboard"
 Name: "{group}\허브 상태 확인"; Filename: "{app}\hub\check-hub.bat"; WorkingDir: "{app}\hub"
 Name: "{group}\허브 켜기"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\hub\start-hub-hidden.vbs"""; WorkingDir: "{app}\hub"
 Name: "{group}\허브 끄기"; Filename: "{app}\hub\stop-hub.bat"; WorkingDir: "{app}\hub"
 Name: "{group}\허브 기록 폴더"; Filename: "{app}\hub\logs"
-Name: "{group}\MedicalRadar 제거"; Filename: "{uninstallexe}"
-Name: "{autostartup}\MedicalRadar 허브"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\hub\start-hub-hidden.vbs"""; WorkingDir: "{app}\hub"
+Name: "{group}\JcomsCare 제거"; Filename: "{uninstallexe}"
+Name: "{autostartup}\JcomsCare 허브"; Filename: "{sys}\wscript.exe"; Parameters: """{app}\hub\start-hub-hidden.vbs"""; WorkingDir: "{app}\hub"
 
 [Run]
 #ifndef TestBuild
@@ -66,9 +68,9 @@ Filename: "{app}\dashboard\rhc_monitor_v2.exe"; WorkingDir: "{app}\dashboard"; D
 
 [UninstallRun]
 Filename: "powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\hub\hub-control.ps1"" -Action stop -HubDir ""{app}\hub"""; Flags: runhidden waituntilterminated; RunOnceId: "StopHub"
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedicalRadar hub modules"""; Flags: runhidden; RunOnceId: "FwModules"
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedicalRadar hub discovery"""; Flags: runhidden; RunOnceId: "FwDiscovery"
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""MedicalRadar hub API"""; Flags: runhidden; RunOnceId: "FwApi"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""JcomsCare hub modules"""; Flags: runhidden; RunOnceId: "FwModules"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""JcomsCare hub discovery"""; Flags: runhidden; RunOnceId: "FwDiscovery"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""JcomsCare hub API"""; Flags: runhidden; RunOnceId: "FwApi"
 
 [UninstallDelete]
 Type: files; Name: "{app}\hub\hub-args.txt"
@@ -174,7 +176,7 @@ begin
          HubDir + '"', '', SW_HIDE, ewWaitUntilTerminated, Code);
   // another hub (e.g. C:\JCOMS\MedicalRadarHub) would fight over the module port and the modules
   if PowerShell('if (Get-NetTCPConnection -LocalPort 55011 -State Listen -ErrorAction SilentlyContinue) { exit 3 }') = 3 then
-    Result := '이 PC에서 다른 MedicalRadar 허브가 이미 실행 중입니다 (TCP 55011 사용 중, 예: C:\JCOMS\MedicalRadarHub).' + #13#10 +
+    Result := '이 PC에서 다른 허브가 이미 실행 중입니다 (TCP 55011 사용 중, 예: C:\JCOMS\MedicalRadarHub).' + #13#10 +
               '그 허브를 끄고 시작 프로그램에서 뺀 뒤 다시 설치하세요. 허브 두 개가 같은 모듈을 받으면 연결이 끊깁니다.';
 end;
 
@@ -205,12 +207,12 @@ begin
     Args := Args + ' --api-bind 0.0.0.0 --api-allow ' + IPs;
   SaveStringToFile(HubDir + '\hub-args.txt', Args, False);
 
-  Firewall('MedicalRadar hub modules', 'protocol=TCP localport=55011 remoteip=localsubnet');
-  Firewall('MedicalRadar hub discovery', 'protocol=UDP localport=55012 remoteip=localsubnet');
+  Firewall('JcomsCare hub modules', 'protocol=TCP localport=55011 remoteip=localsubnet');
+  Firewall('JcomsCare hub discovery', 'protocol=UDP localport=55012 remoteip=localsubnet');
   if IPs <> '' then
-    Firewall('MedicalRadar hub API', 'protocol=TCP localport=8770 remoteip=' + IPs)
+    Firewall('JcomsCare hub API', 'protocol=TCP localport=8770 remoteip=' + IPs)
   else
-    Firewall('MedicalRadar hub API', '');
+    Firewall('JcomsCare hub API', '');
 
   // first run of the dashboard on this PC: connect it to this hub
   Settings := ExpandConstant('{localappdata}\Incare24V2\monitor-settings.json');
