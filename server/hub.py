@@ -517,19 +517,17 @@ class Hub:
                 current = dev.tls is stream
                 if current:
                     dev.tls = None
-            if not current:      # a newer session of the same module took over: leave it alone
-                stream.ended.set()
-                return
-            dev.engine_send(b"G")
-            if self.recorder is not None:
-                self.recorder.gap(dev, "disconnected")
-            # The bed keeps its state for SHOW_HOLD: a quick reconnect continues where it left off
-            # (the engine bridges the gap); a longer silence ends the row in summary().
-            self.event(dev, "disconnected", address)
-            if dev.ota is not None:
-                dev.ota.on_closed()
-            if (job := dev.learn) is not None:
-                job.on_closed()
+            if current:          # else a newer session of the same module took over: leave it alone
+                dev.engine_send(b"G")
+                if self.recorder is not None:
+                    self.recorder.gap(dev, "disconnected")
+                # The bed keeps its state for SHOW_HOLD: a quick reconnect continues where it left off
+                # (the engine bridges the gap); a longer silence ends the row in summary().
+                self.event(dev, "disconnected", address)
+                if dev.ota is not None:
+                    dev.ota.on_closed()
+                if (job := dev.learn) is not None:
+                    job.on_closed()
             stream.ended.set()
 
     def listen(self, bind, port, key):
