@@ -7,7 +7,8 @@ Tables
                  installation values (height, tilt, distance, mount, position,
                  installer, note) and the empty-room profile (HRP2) used there
   profiles       HRP2 empty-room profiles by SHA-256 (the file itself)
-  measurements   1 Hz rows per module
+  measurements   1 Hz rows per module (the last --keep-days days, hub_retention.py)
+  vitals_packed  older days: per module and minute, the 60 per-second heart/breath values
   events         connect, disconnect, fall, ack, installation, update ...
 
 Measurements stay keyed by module serial; bed history is the measurements of
@@ -53,6 +54,9 @@ CREATE TABLE IF NOT EXISTS measurements (
     serial TEXT NOT NULL, ts TEXT NOT NULL, presence TEXT NOT NULL,
     heart REAL, breath REAL, fall INTEGER NOT NULL,
     PRIMARY KEY (serial, ts)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS vitals_packed (
+    serial TEXT NOT NULL, minute TEXT NOT NULL, data BLOB NOT NULL,
+    PRIMARY KEY (serial, minute)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY, serial TEXT NOT NULL, ts TEXT NOT NULL, kind TEXT NOT NULL, detail TEXT);
 CREATE INDEX IF NOT EXISTS events_serial_ts ON events (serial, ts);
@@ -355,13 +359,54 @@ class Store:
         return row[0] if row else None
 
     def history(self, serial, start, end, limit, step=1):
-        """1 Hz rows of one module, or per-minute rows (step=60): mean heart/breath, any fall, 재실 > 공실 > 판정중."""
-        return self._history("FROM measurements m WHERE m.serial=? AND m.ts>=? AND m.ts<=?",
+        """1 Hz rows of one module, or per-minute rows (step=60): mean heart/breath, any fall, 재실 > 공실 > 판정중.
+
+        Days already packed (hub_retention.py) come back as 1 Hz heart/breath with presence 재실 where
+        a value exists (vitals are only measured on an occupied bed), fall 0 and "packed": true."""
+        rows = self._history("FROM measurements m WHERE m.serial=? AND m.ts>=? AND m.ts<=?",
                              (serial, start, end), limit, step)
+        return self._with_packed(rows, [(serial, start, end, True)], limit, step, with_serial=False)
 
     def bed_history(self, bed_id, start, end, limit, step=1):
         """Rows of whichever module was installed on the bed at the time (with its serial)."""
-        return self._history(BED_ROWS, (bed_id, start, end), limit, step, with_serial=True)
+        rows = self._history(BED_ROWS, (bed_id, start, end), limit, step, with_serial=True)
+        spans = [(r["serial"], max(start, r["installed_at"]), min(end, r["removed_at"] or end),
+                  not r["removed_at"] or r["removed_at"] > end)
+                 for r in self._read("SELECT serial, installed_at, removed_at FROM installations WHERE bed_id=? "
+                                     "AND installed_at <= ? AND (removed_at IS NULL OR removed_at > ?)",
+                                     (bed_id, end, start))]
+        return self._with_packed(rows, spans, limit, step, with_serial=True)
+
+    def _with_packed(self, rows, spans, limit, step, with_serial):
+        """Adds the packed days of each (serial, start, end, end_included) span to rows."""
+        from hub_retention import unpack
+        packed = []
+        for serial, start, end, end_included in spans:
+            for r in self._read("SELECT minute, data FROM vitals_packed WHERE serial=? AND minute>=? AND minute<=? "
+                                "ORDER BY minute", (serial, start[:16], end[:16])):
+                seconds = []
+                for i, (heart, breath) in enumerate(unpack(r["data"])):
+                    ts = f"{r['minute']}:{i:02d}"
+                    if (heart is None and breath is None) or ts < start or ts > end or (not end_included and ts >= end):
+                        continue
+                    seconds.append((ts, heart, breath))
+                if not seconds:
+                    continue
+                extra = {"serial": serial} if with_serial else {}
+                if step == 60:
+                    mean = lambda vs: round(sum(vs) / len(vs), 1) if vs else None  # noqa: E731
+                    packed.append({"ts": f"{r['minute']}:00", "presence": "재실",
+                                   "heart": mean([h for _, h, _ in seconds if h is not None]),
+                                   "breath": mean([b for _, _, b in seconds if b is not None]),
+                                   "fall": 0, **extra, "packed": True})
+                else:
+                    packed += [{"ts": ts, "presence": "재실", "heart": h, "breath": b, "fall": 0, **extra,
+                                "packed": True} for ts, h, b in seconds]
+                if len(packed) >= limit:
+                    break
+        if not packed:
+            return rows
+        return sorted(packed + rows, key=lambda r: r["ts"])[:limit]
 
     def _history(self, source, args, limit, step, with_serial=False):
         if step == 60:

@@ -10,7 +10,7 @@ Each module gets one folder per hour under <db dir>/raw/<serial>/<YYYYmmdd_HH>/:
   keep.txt      why the hour is kept: a suspected fall, or a mark from POST /api/record/mark
 
 Hours without keep.txt are deleted once they are older than --raw-hours (an hour of one module is
-about 160 MB). A fall keeps its own hour and the hour before it, so the minutes leading up to it
+about 160 MB); kept hours go after --keep-days days (hub_retention.py). A fall keeps its own hour and the hour before it, so the minutes leading up to it
 are there even when it comes right after the hour turns. Recording pauses while the disk has
 less than MIN_FREE_BYTES free.
 """

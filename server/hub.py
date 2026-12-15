@@ -517,19 +517,17 @@ class Hub:
                 current = dev.tls is stream
                 if current:
                     dev.tls = None
-            if not current:      # a newer session of the same module took over: leave it alone
-                stream.ended.set()
-                return
-            dev.engine_send(b"G")
-            if self.recorder is not None:
-                self.recorder.gap(dev, "disconnected")
-            # The bed keeps its state for SHOW_HOLD: a quick reconnect continues where it left off
-            # (the engine bridges the gap); a longer silence ends the row in summary().
-            self.event(dev, "disconnected", address)
-            if dev.ota is not None:
-                dev.ota.on_closed()
-            if (job := dev.learn) is not None:
-                job.on_closed()
+            if current:          # else a newer session of the same module took over: leave it alone
+                dev.engine_send(b"G")
+                if self.recorder is not None:
+                    self.recorder.gap(dev, "disconnected")
+                # The bed keeps its state for SHOW_HOLD: a quick reconnect continues where it left off
+                # (the engine bridges the gap); a longer silence ends the row in summary().
+                self.event(dev, "disconnected", address)
+                if dev.ota is not None:
+                    dev.ota.on_closed()
+                if (job := dev.learn) is not None:
+                    job.on_closed()
             stream.ended.set()
 
     def listen(self, bind, port, key):
@@ -642,7 +640,10 @@ def build_parser():
                    help="address of the dashboard API (e.g. 192.168.0.4 for dashboards on other PCs)")
     p.add_argument("--raw-hours", type=int, default=6,
                    help="keep the modules' raw frames of the last N hours in <db dir>/raw (hours with a "
-                        "suspected fall are kept until deleted by hand; 0 = no recording)")
+                        "suspected fall are kept for --keep-days days; 0 = no recording)")
+    p.add_argument("--keep-days", type=int, default=7,
+                   help="after N days keep only the per-second heart/breath values (packed per minute) and the "
+                        "events, and delete the raw hours, fall hours too (hub_retention.py; 0 = keep everything)")
     p.add_argument("--api-allow", default="",
                    help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
     p.add_argument("--api-plain", action="store_true",
@@ -662,6 +663,10 @@ def main(argv=None):
     from hub_record import Recorder
     recorder = Recorder(Path(args.db).resolve().parent / "raw", args.raw_hours) if args.raw_hours > 0 else None
     hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store, recorder=recorder)
+    if args.keep_days > 0:
+        import hub_retention
+        hub_retention.start(store, Path(args.db).resolve().parent / "raw", args.keep_days,
+                            log=lambda text: print(text, flush=True))
     if args.api_port:
         allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
         api = Api(hub, store)
