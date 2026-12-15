@@ -42,9 +42,10 @@ def packets(path):
 
 
 class FakeModule(threading.Thread):
-    def __init__(self, port, key, serial, frames, fps=50, fall=0, stall=None, mac=None):
+    def __init__(self, port, key, serial, frames, fps=50, fall=0, stall=None, mac=None, hello_delay=0):
         super().__init__(daemon=True)
         self.mac = mac
+        self.hello_delay = hello_delay  # answer serialStatus this many seconds late (a stale attempt)
         self.port, self.key, self.serial, self.frames, self.fps, self.fall = port, key, serial, frames, fps, fall
         self.stall = stall  # (frame index, seconds): stop sending like a Wi-Fi stall, then go on
         self.commands = []
@@ -59,7 +60,7 @@ class FakeModule(threading.Thread):
         seq = 0
         with socket.create_connection(("127.0.0.1", self.port)) as raw, ctx.wrap_socket(raw) as tls:
             tls.settimeout(0.01)
-            buf = b""
+            buf, asked, opened = b"", False, time.monotonic()
             for i, packet in enumerate(self.frames):
                 try:
                     buf += tls.recv(1024)
@@ -70,11 +71,13 @@ class FakeModule(threading.Thread):
                 while b"\n" in buf:
                     line, buf = buf.split(b"\n", 1)
                     self.commands.append(line.decode())
-                    if line == b"C:serialStatus":
-                        reply = (f"serialStatus\r\nserial={self.serial} provisional=0 time=host fall={self.fall} "
-                                 f"mac={self.mac or f'000000{i:06X}'}\nDone\nmmwDemo:/>\n").encode()
-                        tls.sendall(record(1, reply, seq))
-                        seq += 1
+                    asked |= line == b"C:serialStatus"
+                if asked and time.monotonic() - opened >= self.hello_delay:
+                    asked = False
+                    reply = (f"serialStatus\r\nserial={self.serial} provisional=0 time=host fall={self.fall} "
+                             f"mac={self.mac or f'000000{i:06X}'}\nDone\nmmwDemo:/>\n").encode()
+                    tls.sendall(record(1, reply, seq))
+                    seq += 1
                 try:
                     tls.sendall(record(3, packet + struct.pack("<I", zlib.crc32(packet)), seq))
                 except OSError:
@@ -190,6 +193,35 @@ class HubTest(unittest.TestCase):
         self.assertEqual(dev.sessions, 2)
         self.assertTrue(all(seen), seen)
         self.assertGreaterEqual(dev.frames, 50 + 120)   # b's frames before the hello are not counted
+
+    def test_late_answer_of_an_older_attempt_keeps_the_newer_session(self):
+        # The module gave up on attempt a and opened b; a's hello arrives only after b took over.
+        # a must not end b (2026-12-15: 9 times the stale attempt ended the fresh session).
+        a = FakeModule(self.port, self.key, "HRS-2026-0013", self.occupied[:150], mac="0000000000D4",
+                       hello_delay=2.5)
+        a.start()
+        time.sleep(0.5)
+        b = FakeModule(self.port, self.key, "HRS-2026-0013", self.occupied[:200], mac="0000000000D4")
+        b.start()
+        b.closed.wait(20), a.closed.wait(20)
+        time.sleep(0.5)
+        dev = self.hub.devices["HRS-2026-0013"]
+        self.assertEqual(dev.sessions, 1)
+        self.assertGreaterEqual(dev.frames, 195)          # b was never cut off
+
+    def test_reconnect_wait_lets_a_command_reach_its_module(self):
+        a = FakeModule(self.port, self.key, "HRS-2026-0014", self.occupied[:40], mac="0000000000E5")
+        a.start()
+        a.closed.wait(15)
+        time.sleep(0.5)
+        self.assertIsNone(self.hub.connected("HRS-2026-0014", wait=0.5))      # gone, nobody comes back
+        b = FakeModule(self.port, self.key, "HRS-2026-0014", self.occupied[:150], mac="0000000000E5")
+        threading.Timer(1.5, b.start).start()
+        started = time.monotonic()
+        dev = self.hub.connected("HRS-2026-0014")                              # back within the wait
+        self.assertIsNotNone(dev)
+        self.assertGreater(time.monotonic() - started, 1.0)
+        b.closed.wait(15)
 
     def test_duplicate_serial_rejected(self):
         a = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20, mac="0000000000A1")
