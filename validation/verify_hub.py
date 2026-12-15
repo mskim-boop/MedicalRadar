@@ -114,7 +114,7 @@ class HubTest(unittest.TestCase):
         cls.key = secrets.token_bytes(32)
         cls.tmp = tempfile.TemporaryDirectory()
         profiles = Path(cls.tmp.name)
-        (profiles / "HRS-2026-0002.hrp2").write_bytes(PROFILE.read_bytes())
+        (profiles / "HRS-2026-0002.hrp2").write_bytes(PROFILE.read_bytes())   # renamed to JCC-2026-0002.hrp2 by the hub
         cls.store = Store()
         cls.hub = hubmod.Hub(profiles, PROFILE, store=cls.store)
         with socket.socket() as s:
@@ -133,23 +133,23 @@ class HubTest(unittest.TestCase):
         cls.tmp.cleanup()
 
     def test_concurrent_modules_and_fall(self):
-        a = FakeModule(self.port, self.key, "HRS-2026-0001", self.occupied)
-        b = FakeModule(self.port, self.key, "HRS-2026-0002", self.fall)
+        a = FakeModule(self.port, self.key, "JCC-2026-0001", self.occupied)
+        b = FakeModule(self.port, self.key, "JCC-2026-0002", self.fall)
         a.start(), b.start()
         a.closed.wait(30), b.closed.wait(30)
         time.sleep(4)
         serials = {r["serial"] for r in self.store.rows}
-        self.assertEqual(serials, {"HRS-2026-0001", "HRS-2026-0002"})
-        self.assertEqual(self.hub.devices["HRS-2026-0002"].profile.name, "HRS-2026-0002.hrp2")
-        self.assertEqual(self.hub.devices["HRS-2026-0001"].frames, len(self.occupied))
-        self.assertEqual(self.hub.devices["HRS-2026-0002"].frames, len(self.fall))
+        self.assertEqual(serials, {"JCC-2026-0001", "JCC-2026-0002"})
+        self.assertEqual(self.hub.devices["JCC-2026-0002"].profile.name, "JCC-2026-0002.hrp2")
+        self.assertEqual(self.hub.devices["JCC-2026-0001"].frames, len(self.occupied))
+        self.assertEqual(self.hub.devices["JCC-2026-0002"].frames, len(self.fall))
         kinds = [(s, k) for s, k, _ in self.store.events]
-        self.assertIn(("HRS-2026-0002", "fall_suspected"), kinds)
-        self.assertNotIn(("HRS-2026-0001", "fall_suspected"), kinds)
-        self.assertIn(("HRS-2026-0001", "disconnected"), kinds)
-        occupied = [r for r in self.store.rows if r["serial"] == "HRS-2026-0001"]
+        self.assertIn(("JCC-2026-0002", "fall_suspected"), kinds)
+        self.assertNotIn(("JCC-2026-0001", "fall_suspected"), kinds)
+        self.assertIn(("JCC-2026-0001", "disconnected"), kinds)
+        occupied = [r for r in self.store.rows if r["serial"] == "JCC-2026-0001"]
         self.assertTrue(any(r["presence"] == "재실" for r in occupied))
-        b_cmds = next(m for m in (a, b) if m.serial == "HRS-2026-0002").commands
+        b_cmds = next(m for m in (a, b) if m.serial == "JCC-2026-0002").commands
         self.assertIn("C:SET_FALL 1", b_cmds)  # latch mirrored into that module only
         self.assertNotIn("C:SET_FALL 1", a.commands)
         # a stopped module keeps its row for SHOW_HOLD (a Wi-Fi stall), then no frames, no rows
@@ -161,35 +161,35 @@ class HubTest(unittest.TestCase):
     def test_wifi_stall_keeps_the_session_and_the_bed(self):
         # 4 s without data: more than the old 3 s read timeout, less than LINK_IDLE and the
         # 5 s SHOW_HOLD. The session stays open and the bed keeps its row the whole time.
-        m = FakeModule(self.port, self.key, "HRS-2026-0003", self.occupied[:200], stall=(100, 4))
+        m = FakeModule(self.port, self.key, "JCC-2026-0003", self.occupied[:200], stall=(100, 4))
         m.start()
         time.sleep(2.5)
-        start = len([e for e in self.store.events if e[0] == "HRS-2026-0003"])
+        start = len([e for e in self.store.events if e[0] == "JCC-2026-0003"])
         seen = []
         while not m.closed.is_set():
-            seen.append(self.hub.devices["HRS-2026-0003"].online())
+            seen.append(self.hub.devices["JCC-2026-0003"].online())
             time.sleep(0.25)
-        kinds = [k for s, k, _ in self.store.events[start:] if s == "HRS-2026-0003"]
+        kinds = [k for s, k, _ in self.store.events[start:] if s == "JCC-2026-0003"]
         self.assertNotIn("disconnected", kinds[:-1] if kinds and kinds[-1] == "disconnected" else kinds)
         self.assertGreater(len(seen), 12)   # the stall happened while we watched
         self.assertTrue(all(seen), seen)
-        self.assertEqual(self.hub.devices["HRS-2026-0003"].gaps, 0)
+        self.assertEqual(self.hub.devices["JCC-2026-0003"].gaps, 0)
 
     def test_same_module_reconnect_replaces_its_stalled_session(self):
         # The module gives up on a stalled link and connects again while the hub still holds the old
         # session (LINK_IDLE). The same module (same MAC) takes over at once; the bed stays shown.
-        a = FakeModule(self.port, self.key, "HRS-2026-0011", self.occupied[:60], mac="0000000000C3",
+        a = FakeModule(self.port, self.key, "JCC-2026-0011", self.occupied[:60], mac="0000000000C3",
                        stall=(50, 8))
         a.start()
         time.sleep(1.5)
-        b = FakeModule(self.port, self.key, "HRS-2026-0011", self.occupied[:150], mac="0000000000C3")
+        b = FakeModule(self.port, self.key, "JCC-2026-0011", self.occupied[:150], mac="0000000000C3")
         b.start()
         seen = []
         while not b.closed.is_set():
-            seen.append(self.hub.devices["HRS-2026-0011"].online())
+            seen.append(self.hub.devices["JCC-2026-0011"].online())
             time.sleep(0.25)
         a.closed.wait(15)
-        dev = self.hub.devices["HRS-2026-0011"]
+        dev = self.hub.devices["JCC-2026-0011"]
         self.assertEqual(dev.sessions, 2)
         self.assertTrue(all(seen), seen)
         self.assertGreaterEqual(dev.frames, 50 + 120)   # b's frames before the hello are not counted
@@ -197,41 +197,57 @@ class HubTest(unittest.TestCase):
     def test_late_answer_of_an_older_attempt_keeps_the_newer_session(self):
         # The module gave up on attempt a and opened b; a's hello arrives only after b took over.
         # a must not end b (2026-12-15: 9 times the stale attempt ended the fresh session).
-        a = FakeModule(self.port, self.key, "HRS-2026-0013", self.occupied[:150], mac="0000000000D4",
+        a = FakeModule(self.port, self.key, "JCC-2026-0013", self.occupied[:150], mac="0000000000D4",
                        hello_delay=2.5)
         a.start()
         time.sleep(0.5)
-        b = FakeModule(self.port, self.key, "HRS-2026-0013", self.occupied[:200], mac="0000000000D4")
+        b = FakeModule(self.port, self.key, "JCC-2026-0013", self.occupied[:200], mac="0000000000D4")
         b.start()
         b.closed.wait(20), a.closed.wait(20)
         time.sleep(0.5)
-        dev = self.hub.devices["HRS-2026-0013"]
+        dev = self.hub.devices["JCC-2026-0013"]
         self.assertEqual(dev.sessions, 1)
         self.assertGreaterEqual(dev.frames, 195)          # b was never cut off
 
     def test_reconnect_wait_lets_a_command_reach_its_module(self):
-        a = FakeModule(self.port, self.key, "HRS-2026-0014", self.occupied[:40], mac="0000000000E5")
+        a = FakeModule(self.port, self.key, "JCC-2026-0014", self.occupied[:40], mac="0000000000E5")
         a.start()
         a.closed.wait(15)
         time.sleep(0.5)
-        self.assertIsNone(self.hub.connected("HRS-2026-0014", wait=0.5))      # gone, nobody comes back
-        b = FakeModule(self.port, self.key, "HRS-2026-0014", self.occupied[:150], mac="0000000000E5")
+        self.assertIsNone(self.hub.connected("JCC-2026-0014", wait=0.5))      # gone, nobody comes back
+        b = FakeModule(self.port, self.key, "JCC-2026-0014", self.occupied[:150], mac="0000000000E5")
         threading.Timer(1.5, b.start).start()
         started = time.monotonic()
-        dev = self.hub.connected("HRS-2026-0014")                              # back within the wait
+        dev = self.hub.connected("JCC-2026-0014")                              # back within the wait
         self.assertIsNotNone(dev)
         self.assertGreater(time.monotonic() - started, 1.0)
         b.closed.wait(15)
 
+    def test_old_hrs_number_is_the_jcc_module_and_gets_stored(self):
+        # Modules numbered before 2026-12-15 report HRS-...: the hub uses the JCC name and asks the
+        # module to store it; the profile file HRS-2026-0002.hrp2 was renamed when the hub started.
+        self.assertTrue((self.hub.profiles / "JCC-2026-0002.hrp2").is_file())
+        self.assertFalse((self.hub.profiles / "HRS-2026-0002.hrp2").exists())
+        a = FakeModule(self.port, self.key, "HRS-2026-0015", self.occupied[:100], mac="0000000000F6")
+        a.start()
+        a.closed.wait(15)
+        self.assertIn("JCC-2026-0015", self.hub.devices)
+        self.assertNotIn("HRS-2026-0015", self.hub.devices)
+        self.assertIn("C:SET_SERIAL JCC-2026-0015", a.commands)
+        b = FakeModule(self.port, self.key, "JCC-2026-0016", self.occupied[:60], mac="0000000000F7")
+        b.start()
+        b.closed.wait(15)
+        self.assertFalse([c for c in b.commands if c.startswith("C:SET_SERIAL")])   # already JCC
+
     def test_duplicate_serial_rejected(self):
-        a = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20, mac="0000000000A1")
+        a = FakeModule(self.port, self.key, "JCC-2026-0009", self.occupied[:100], fps=20, mac="0000000000A1")
         a.start()
         time.sleep(1)
-        b = FakeModule(self.port, self.key, "HRS-2026-0009", self.occupied[:100], fps=20, mac="0000000000B2")
+        b = FakeModule(self.port, self.key, "JCC-2026-0009", self.occupied[:100], fps=20, mac="0000000000B2")
         b.start()
         b.closed.wait(15)
         a.closed.wait(15)
-        self.assertEqual(self.hub.devices["HRS-2026-0009"].sessions, 1)
+        self.assertEqual(self.hub.devices["JCC-2026-0009"].sessions, 1)
 
 
 class ApiHarness(unittest.TestCase):
@@ -289,33 +305,33 @@ class StoreApiTest(ApiHarness):
     def test_store_and_api(self):
         frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:300]
         fall = packets(SAMPLES / "03_fall" / "uart.bin")
-        a = FakeModule(self.port, self.key, "HRS-2026-0001", frames, fps=40)
-        b = FakeModule(self.port, self.key, "HRS-2026-0002", fall, fps=40)
+        a = FakeModule(self.port, self.key, "JCC-2026-0001", frames, fps=40)
+        b = FakeModule(self.port, self.key, "JCC-2026-0002", fall, fps=40)
         a.start(), b.start()
         time.sleep(3)
         code, live = self.call("/api/live")
         self.assertEqual(code, 200)
-        self.assertEqual({r["serial"] for r in live if r["online"]}, {"HRS-2026-0001", "HRS-2026-0002"})
+        self.assertEqual({r["serial"] for r in live if r["online"]}, {"JCC-2026-0001", "JCC-2026-0002"})
         # assignment, then moving another module onto the same bed
-        self.assertEqual(self.call("/api/assign", {"serial": "HRS-2026-0001", "room": "302", "bedNo": 1}, "assign")[0], 200)
-        self.assertEqual(self.call("/api/assign", {"serial": "HRS-2026-0002", "room": "302", "bedNo": 1}, "assign")[0], 200)
+        self.assertEqual(self.call("/api/assign", {"serial": "JCC-2026-0001", "room": "302", "bedNo": 1}, "assign")[0], 200)
+        self.assertEqual(self.call("/api/assign", {"serial": "JCC-2026-0002", "room": "302", "bedNo": 1}, "assign")[0], 200)
         devices = {d["serial"]: d for d in self.call("/api/devices")[1]}
-        self.assertEqual(devices["HRS-2026-0002"]["label"], "302-1")
-        self.assertIsNone(devices["HRS-2026-0001"]["label"])
+        self.assertEqual(devices["JCC-2026-0002"]["label"], "302-1")
+        self.assertIsNone(devices["JCC-2026-0001"]["label"])
         # POST guards
-        self.assertEqual(self.call("/api/assign", {"serial": "HRS-2026-0001", "room": "302", "bedNo": 2})[0], 403)
+        self.assertEqual(self.call("/api/assign", {"serial": "JCC-2026-0001", "room": "302", "bedNo": 2})[0], 403)
         self.assertEqual(self.call("/api/assign", {"serial": "bad", "room": "302", "bedNo": 2}, "assign")[0], 400)
         a.closed.wait(30), b.closed.wait(30)
         time.sleep(1.5)
         code, hist = self.call("/api/history?label=302-1")
         self.assertEqual(code, 200)
-        self.assertEqual(hist["serial"], "HRS-2026-0002")
+        self.assertEqual(hist["serial"], "JCC-2026-0002")
         self.assertGreater(len(hist["rows"]), 3)
         self.assertTrue(any(r["fall"] for r in hist["rows"]))
-        events = self.call("/api/events?serial=HRS-2026-0002")[1]
+        events = self.call("/api/events?serial=JCC-2026-0002")[1]
         kinds = {e["kind"] for e in events}
         self.assertTrue({"connected", "fall_suspected", "installed", "disconnected"} <= kinds, kinds)
-        moved = {e["kind"] for e in self.call("/api/events?serial=HRS-2026-0001")[1]}
+        moved = {e["kind"] for e in self.call("/api/events?serial=JCC-2026-0001")[1]}
         self.assertIn("uninstalled", moved)          # 0001 was moved off 302-1 by 0002's installation
         self.assertEqual(self.call("/api/history?label=999-9")[0], 404)
         code, minutes = self.call("/api/history?label=302-1&step=60")
@@ -328,11 +344,11 @@ class StoreApiTest(ApiHarness):
         deadline = time.monotonic() + hubmod.SHOW_HOLD + 3
         while True:
             live = {r["serial"]: r for r in self.call("/api/live")[1]}
-            if not live["HRS-2026-0001"]["online"] or time.monotonic() > deadline:
+            if not live["JCC-2026-0001"]["online"] or time.monotonic() > deadline:
                 break
             time.sleep(0.5)
-        self.assertFalse(live["HRS-2026-0001"]["online"])
-        self.assertIsNone(live["HRS-2026-0001"]["heart"])
+        self.assertFalse(live["JCC-2026-0001"]["online"])
+        self.assertIsNone(live["JCC-2026-0001"]["heart"])
 
 
 
@@ -445,20 +461,20 @@ class OtaTest(ApiHarness):
     def test_update_confirmed_and_rolled_back(self):
         image = b"\xe9" + secrets.token_bytes(20_000) + b"HRS_OTA_V1" + secrets.token_bytes(3_000)
         frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 3
-        good = OtaFakeModule(self.port, self.key, "HRS-2026-0011", frames)
-        bad = OtaFakeModule(self.port, self.key, "HRS-2026-0012", frames, outcome="rollback")
+        good = OtaFakeModule(self.port, self.key, "JCC-2026-0011", frames)
+        bad = OtaFakeModule(self.port, self.key, "JCC-2026-0012", frames, outcome="rollback")
         good.start(), bad.start()
-        self.wait_connected("HRS-2026-0011"), self.wait_connected("HRS-2026-0012")
+        self.wait_connected("JCC-2026-0011"), self.wait_connected("JCC-2026-0012")
         # refused: no wireless-update marker, not an app image, missing action header
-        self.assertEqual(self.update("HRS-2026-0011", b"\xe9" + bytes(5000))[0], 400)
-        self.assertEqual(self.update("HRS-2026-0011", b"PK" + bytes(5000) + b"HRS_OTA_V1")[0], 400)
-        self.assertEqual(self.update("HRS-2026-0011", image, action=None)[0], 403)
-        self.assertEqual(self.call("/api/ota?serial=HRS-2026-0011")[0], 404)
+        self.assertEqual(self.update("JCC-2026-0011", b"\xe9" + bytes(5000))[0], 400)
+        self.assertEqual(self.update("JCC-2026-0011", b"PK" + bytes(5000) + b"HRS_OTA_V1")[0], 400)
+        self.assertEqual(self.update("JCC-2026-0011", image, action=None)[0], 403)
+        self.assertEqual(self.call("/api/ota?serial=JCC-2026-0011")[0], 404)
 
-        self.assertEqual(self.update("HRS-2026-0011", image)[0], 200)
-        self.assertEqual(self.update("HRS-2026-0011", image)[0], 400)      # one update at a time
-        self.assertEqual(self.update("HRS-2026-0012", image)[0], 200)
-        ok, back = self.finish("HRS-2026-0011"), self.finish("HRS-2026-0012")
+        self.assertEqual(self.update("JCC-2026-0011", image)[0], 200)
+        self.assertEqual(self.update("JCC-2026-0011", image)[0], 400)      # one update at a time
+        self.assertEqual(self.update("JCC-2026-0012", image)[0], 200)
+        ok, back = self.finish("JCC-2026-0011"), self.finish("JCC-2026-0012")
         self.assertEqual(ok["state"], "confirmed", ok)
         self.assertEqual((ok["part"], ok["fromBuild"], ok["build"], ok["sent"]), ("app0", "0ld0b1d0", "new0b1d0", len(image)))
         self.assertEqual(good.image, image)
@@ -466,15 +482,15 @@ class OtaTest(ApiHarness):
         self.assertEqual(back["state"], "rolled_back", back)
         self.assertEqual(bad.part, 1)
         kinds = {(e["serial"], e["kind"]) for e in self.call("/api/events?kind=")[1]}
-        self.assertTrue({("HRS-2026-0011", "ota_started"), ("HRS-2026-0011", "ota_confirmed"),
-                         ("HRS-2026-0012", "ota_rolled_back")} <= kinds, kinds)
+        self.assertTrue({("JCC-2026-0011", "ota_started"), ("JCC-2026-0011", "ota_confirmed"),
+                         ("JCC-2026-0012", "ota_rolled_back")} <= kinds, kinds)
         good.finished.wait(30), bad.finished.wait(30)
 
     def test_module_without_update_support_is_refused(self):
-        plain = FakeModule(self.port, self.key, "HRS-2026-0013", packets(SAMPLES / "02_occupied" / "uart.bin")[:150], fps=20)
+        plain = FakeModule(self.port, self.key, "JCC-2026-0013", packets(SAMPLES / "02_occupied" / "uart.bin")[:150], fps=20)
         plain.start()
-        self.wait_connected("HRS-2026-0013")
-        code, body = self.update("HRS-2026-0013", b"\xe9" + bytes(5000) + b"HRS_OTA_V1")
+        self.wait_connected("JCC-2026-0013")
+        code, body = self.update("JCC-2026-0013", b"\xe9" + bytes(5000) + b"HRS_OTA_V1")
         self.assertEqual(code, 400)
         self.assertIn("cable", body["error"])
         plain.closed.wait(30)
@@ -486,7 +502,7 @@ class InstallationTest(ApiHarness):
 
     def test_install_values_profile_and_bed_history(self):
         store = self.store
-        bad = {"serial": "HRS-2026-0031", "room": "401", "bedNo": 2}
+        bad = {"serial": "JCC-2026-0031", "room": "401", "bedNo": 2}
         self.assertEqual(self.call("/api/install", {**bad, "mount": "floor"}, "install")[0], 400)
         self.assertEqual(self.call("/api/install", {**bad, "heightCm": "high"}, "install")[0], 400)
         self.assertEqual(self.call("/api/install", {**bad, "profilePath": __file__}, "install")[0], 400)   # not HRP2
@@ -499,44 +515,44 @@ class InstallationTest(ApiHarness):
         self.assertEqual((first["label"], first["heightCm"], first["mount"], first["removedAt"]), ("401-2", 210, "wall", None))
         self.assertEqual(first["profileSha"], hubmod.hrp2_sha(PROFILE.read_bytes()))
         # the hub now takes the engine profile from the DB
-        cache = self.hub.profile_for("HRS-2026-0031")
+        cache = self.hub.profile_for("JCC-2026-0031")
         self.assertEqual(cache.read_bytes(), PROFILE.read_bytes())
         self.assertEqual(cache.parent.name, "profile-cache")
         bed = next(b for b in self.call("/api/beds")[1] if b["label"] == "401-2")
         self.assertEqual((bed["floor"], bed["ward"], bed["installation"]["serial"], bed["installation"]["tiltDeg"]),
-                         (4, "4W", "HRS-2026-0031", -30))
+                         (4, "4W", "JCC-2026-0031", -30))
         # module swap on the same bed: rows of each module only within its own installation
-        store.measurements([{"serial": "HRS-2026-0031", "date": "2026-12-01", "time": f"10:00:{s:02d}", "presence": "재실",
+        store.measurements([{"serial": "JCC-2026-0031", "date": "2026-12-01", "time": f"10:00:{s:02d}", "presence": "재실",
                              "heart_bpm": 70.0, "respiration_per_min": 15.0, "fall": False} for s in range(30)])
-        code, body = self.call("/api/install", {"serial": "HRS-2026-0032", "room": "401", "bedNo": 2,
+        code, body = self.call("/api/install", {"serial": "JCC-2026-0032", "room": "401", "bedNo": 2,
                                                 "heightCm": 200}, "install")
         self.assertEqual(code, 200, body)
         bed_id = store.bed_id("401", 2)
         with store.lock:
             store.db.execute("UPDATE installations SET installed_at='2026-12-01 09:00:00', "
-                             "removed_at='2026-12-01 10:00:20' WHERE serial='HRS-2026-0031'")
-            store.db.execute("UPDATE installations SET installed_at='2026-12-01 10:00:20' WHERE serial='HRS-2026-0032'")
-        store.measurements([{"serial": "HRS-2026-0032", "date": "2026-12-01", "time": f"10:00:{s:02d}", "presence": "재실",
+                             "removed_at='2026-12-01 10:00:20' WHERE serial='JCC-2026-0031'")
+            store.db.execute("UPDATE installations SET installed_at='2026-12-01 10:00:20' WHERE serial='JCC-2026-0032'")
+        store.measurements([{"serial": "JCC-2026-0032", "date": "2026-12-01", "time": f"10:00:{s:02d}", "presence": "재실",
                              "heart_bpm": 80.0, "respiration_per_min": 16.0, "fall": s == 40} for s in range(20, 50)])
         rows = store.bed_history(bed_id, "2026-12-01", "2026-12-01 23:59:59", 1000)
         self.assertEqual(len(rows), 50)                                  # 20 s of 0031, then 30 s of 0032
-        self.assertEqual({r["serial"] for r in rows[:20]}, {"HRS-2026-0031"})
-        self.assertEqual({r["serial"] for r in rows[20:]}, {"HRS-2026-0032"})
+        self.assertEqual({r["serial"] for r in rows[:20]}, {"JCC-2026-0031"})
+        self.assertEqual({r["serial"] for r in rows[20:]}, {"JCC-2026-0032"})
         code, hist = self.call("/api/history?label=401-2&from=2026-12-01&to=2026-12-01&step=60")
         self.assertEqual(code, 200)
-        self.assertEqual((hist["serial"], len(hist["rows"]), hist["rows"][0]["fall"]), ("HRS-2026-0032", 1, 1))
+        self.assertEqual((hist["serial"], len(hist["rows"]), hist["rows"][0]["fall"]), ("JCC-2026-0032", 1, 1))
         self.assertAlmostEqual(hist["rows"][0]["heart"], 76.0)            # (20*70 + 30*80) / 50
         history = self.call("/api/installations?label=401-2")[1]
-        self.assertEqual([h["serial"] for h in history], ["HRS-2026-0032", "HRS-2026-0031"])
+        self.assertEqual([h["serial"] for h in history], ["JCC-2026-0032", "JCC-2026-0031"])
         self.assertEqual(history[1]["removedAt"], "2026-12-01 10:00:20")
         # uninstall, then deactivating a bed ends its installation too
-        self.assertEqual(self.call("/api/uninstall", {"serial": "HRS-2026-0032"}, "uninstall")[1]["ended"], 1)
+        self.assertEqual(self.call("/api/uninstall", {"serial": "JCC-2026-0032"}, "uninstall")[1]["ended"], 1)
         self.assertEqual(self.call("/api/installations?label=401-2&current=1")[1], [])
-        self.call("/api/install", {"serial": "HRS-2026-0033", "room": "402", "bedNo": 1}, "install")
+        self.call("/api/install", {"serial": "JCC-2026-0033", "room": "402", "bedNo": 1}, "install")
         self.call("/api/beds", {"room": "402", "bedNo": 1, "active": False}, "beds")
         bed = next(b for b in self.call("/api/beds")[1] if b["label"] == "402-1")
         self.assertEqual((bed["active"], bed["installation"]), (False, None))
-        kinds = [e["kind"] for e in self.call("/api/events?serial=HRS-2026-0031&from=2026-01-01")[1]]
+        kinds = [e["kind"] for e in self.call("/api/events?serial=JCC-2026-0031&from=2026-01-01")[1]]
         self.assertIn("installed", kinds)
         self.assertIn("uninstalled", kinds)
 
@@ -555,13 +571,13 @@ class InstallationTest(ApiHarness):
             CREATE TABLE calibrations (serial TEXT NOT NULL, profile_sha TEXT NOT NULL, profile_path TEXT,
                 first_seen TEXT, PRIMARY KEY (serial, profile_sha));""")
         sha = hubmod.hrp2_sha(PROFILE.read_bytes())
-        db.execute("INSERT INTO devices VALUES ('HRS-2026-0001','4C7525DA887C','302',1,'192.168.0.9',?,?,"
+        db.execute("INSERT INTO devices VALUES ('JCC-2026-0001','4C7525DA887C','302',1,'192.168.0.9',?,?,"
                    "'2026-12-07 15:18:00','2026-12-07 18:00:00')", (str(PROFILE), sha))
-        db.execute("INSERT INTO devices VALUES ('HRS-2026-0002',NULL,NULL,NULL,NULL,NULL,NULL,'2026-12-07 15:00:00',NULL)")
-        db.execute("INSERT INTO events (serial, ts, kind, detail) VALUES ('HRS-2026-0001','2026-12-07 17:55:30',"
+        db.execute("INSERT INTO devices VALUES ('JCC-2026-0002',NULL,NULL,NULL,NULL,NULL,NULL,'2026-12-07 15:00:00',NULL)")
+        db.execute("INSERT INTO events (serial, ts, kind, detail) VALUES ('JCC-2026-0001','2026-12-07 17:55:30',"
                    "'assigned','302-1')")
-        db.execute("INSERT INTO measurements VALUES ('HRS-2026-0001','2026-12-07 17:56:00','재실',84.7,9.2,0)")
-        db.execute("INSERT INTO calibrations VALUES ('HRS-2026-0001',?,?,'2026-12-07 15:18:00')", (sha, str(PROFILE)))
+        db.execute("INSERT INTO measurements VALUES ('JCC-2026-0001','2026-12-07 17:56:00','재실',84.7,9.2,0)")
+        db.execute("INSERT INTO calibrations VALUES ('JCC-2026-0001',?,?,'2026-12-07 15:18:00')", (sha, str(PROFILE)))
         db.commit()
         db.close()
         store = SqlStore(path)
@@ -573,8 +589,8 @@ class InstallationTest(ApiHarness):
             self.assertEqual(store.db.execute("PRAGMA user_version").fetchone()[0], 2)
             [inst] = store.installations()
             self.assertEqual((inst["serial"], inst["room"], inst["bed_no"], inst["installed_at"], inst["profile_sha"]),
-                             ("HRS-2026-0001", "302", 1, "2026-12-07 17:55:30", sha))
-            self.assertEqual(store.installation_profile("HRS-2026-0001"), (sha, PROFILE.read_bytes()))
+                             ("JCC-2026-0001", "302", 1, "2026-12-07 17:55:30", sha))
+            self.assertEqual(store.installation_profile("JCC-2026-0001"), (sha, PROFILE.read_bytes()))
             self.assertEqual(len(store.devices()), 2)
             self.assertEqual(len(store.bed_history(store.bed_id("302", 1), "2026-12-07", "2026-12-07 23:59:59", 10)), 1)
         finally:
@@ -606,10 +622,10 @@ class RolloutTest(ApiHarness):
         frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 3
         self.assertEqual(self.call("/api/ota/all")[0], 404)
         self.assertEqual(self.rollout(image)[0], 400)                 # no modules registered yet
-        first = OtaFakeModule(self.port, self.key, "HRS-2026-0021", frames)
-        plain = FakeModule(self.port, self.key, "HRS-2026-0022", packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 4,
+        first = OtaFakeModule(self.port, self.key, "JCC-2026-0021", frames)
+        plain = FakeModule(self.port, self.key, "JCC-2026-0022", packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 4,
                            fps=20)
-        last = OtaFakeModule(self.port, self.key, "HRS-2026-0023", frames)
+        last = OtaFakeModule(self.port, self.key, "JCC-2026-0023", frames)
         for m in (first, plain, last):
             m.start()
             OtaTest.wait_connected(self, m.serial)
@@ -621,9 +637,9 @@ class RolloutTest(ApiHarness):
         done = self.finish()
         states = {m["serial"]: (m["state"], m["reason"]) for m in done["modules"]}
         self.assertEqual(done["state"], "done", done)
-        self.assertEqual(states, {"HRS-2026-0021": ("confirmed", None),
-                                  "HRS-2026-0022": ("skipped", "no_wireless_update"),
-                                  "HRS-2026-0023": ("confirmed", None)})
+        self.assertEqual(states, {"JCC-2026-0021": ("confirmed", None),
+                                  "JCC-2026-0022": ("skipped", "no_wireless_update"),
+                                  "JCC-2026-0023": ("confirmed", None)})
         self.assertEqual((first.image, last.image), (image, image))
         self.assertEqual(done["counts"], {"confirmed": 2, "skipped": 1})
         for m in (first, last):
@@ -631,8 +647,8 @@ class RolloutTest(ApiHarness):
         plain.closed.wait(60)
 
         # the modules above are offline now; a roll-back stops the rollout before the next module
-        bad = OtaFakeModule(self.port, self.key, "HRS-2026-0029", frames, outcome="rollback")
-        spare = OtaFakeModule(self.port, self.key, "HRS-2026-0030", frames)
+        bad = OtaFakeModule(self.port, self.key, "JCC-2026-0029", frames, outcome="rollback")
+        spare = OtaFakeModule(self.port, self.key, "JCC-2026-0030", frames)
         for m in (bad, spare):
             m.start()
             OtaTest.wait_connected(self, m.serial)
@@ -640,9 +656,9 @@ class RolloutTest(ApiHarness):
         stopped = self.finish()
         states = {m["serial"]: m["state"] for m in stopped["modules"]}
         self.assertEqual(stopped["state"], "stopped", stopped)
-        self.assertEqual(states, {"HRS-2026-0021": "skipped", "HRS-2026-0022": "skipped",
-                                  "HRS-2026-0023": "skipped", "HRS-2026-0029": "rolled_back",
-                                  "HRS-2026-0030": "not_started"})
+        self.assertEqual(states, {"JCC-2026-0021": "skipped", "JCC-2026-0022": "skipped",
+                                  "JCC-2026-0023": "skipped", "JCC-2026-0029": "rolled_back",
+                                  "JCC-2026-0030": "not_started"})
         self.assertTrue(all(m["reason"] == "offline" for m in stopped["modules"] if m["state"] == "skipped"))
         self.assertIsNone(spare.image)
         bad.finished.wait(60)
@@ -1142,8 +1158,8 @@ class WifiTest(ApiHarness):
 
     def test_lists_reach_the_module_or_fail_safely(self):
         frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 6
-        mod = WifiFakeModule(self.port, self.key, "HRS-2026-0041", frames)
-        old = WifiFakeModule(self.port, self.key, "HRS-2026-0042", frames, lists=False)
+        mod = WifiFakeModule(self.port, self.key, "JCC-2026-0041", frames)
+        old = WifiFakeModule(self.port, self.key, "JCC-2026-0042", frames, lists=False)
         mod.start(), old.start()
         OtaTest.wait_connected(self, mod.serial), OtaTest.wait_connected(self, old.serial)
         first = self.until(mod.serial, lambda s: s["module"] is not None)
@@ -1160,7 +1176,7 @@ class WifiTest(ApiHarness):
         self.until(old.serial, lambda s: s["module"] is not None)
         code, body = self.call("/api/wifi/scan", {"serial": old.serial}, "scan")
         self.assertEqual((code, body.get("error")), (400, "firmware has no Wi-Fi list support"))
-        self.assertEqual(self.call("/api/wifi/scan", {"serial": "HRS-2026-0999"}, "scan")[0], 404)
+        self.assertEqual(self.call("/api/wifi/scan", {"serial": "JCC-2026-0999"}, "scan")[0], 404)
 
         # refused requests change nothing
         for body in ({"serials": [mod.serial], "networks": []},
@@ -1169,7 +1185,7 @@ class WifiTest(ApiHarness):
                      {"serials": [mod.serial], "networks": [{"ssid": "a"}, {"ssid": "a"}]},
                      {"serials": [], "networks": [{"ssid": "a"}]}):
             self.assertEqual(self.call("/api/wifi", body, "wifi")[0], 400, body)
-        self.assertEqual(self.call("/api/wifi", {"serials": ["HRS-2026-0999"], "networks": [{"ssid": "a"}]},
+        self.assertEqual(self.call("/api/wifi", {"serials": ["JCC-2026-0999"], "networks": [{"ssid": "a"}]},
                                    "wifi")[0], 404)
         self.assertIsNone(self.wifi(mod.serial)["wanted"])
 
@@ -1247,8 +1263,8 @@ class HubAddressTest(ApiHarness):
     def test_move_revert_and_checks(self):
         import hub_wifi
         frames = packets(SAMPLES / "02_occupied" / "uart.bin")[:200] * 6
-        mod = WifiFakeModule(self.port, self.key, "HRS-2026-0051", frames)
-        old = WifiFakeModule(self.port, self.key, "HRS-2026-0052", frames, lists=False)
+        mod = WifiFakeModule(self.port, self.key, "JCC-2026-0051", frames)
+        old = WifiFakeModule(self.port, self.key, "JCC-2026-0052", frames, lists=False)
         other = socket.create_server(("127.0.0.1", 0))   # stands in for a hub on another address
         elsewhere = f"127.0.0.1:{other.getsockname()[1]}"
         mod.elsewhere.add(elsewhere)
@@ -1344,7 +1360,7 @@ class LearnTest(ApiHarness):
         self.fail("learning did not finish")
 
     def test_learn_empty_room_and_use_the_new_profile(self):
-        serial = "HRS-2026-0041"
+        serial = "JCC-2026-0041"
         self.assertEqual(self.call("/api/learn", {"serial": serial}, "learn")[0], 404)         # not connected
         empty = packets(SAMPLES / "01_empty" / "uart.bin")
         module = FakeModule(self.port, self.key, serial, empty, fps=10)
@@ -1386,7 +1402,7 @@ class LearnTest(ApiHarness):
         again.join(10)
 
     def test_learning_fails_when_the_module_disconnects(self):
-        serial = "HRS-2026-0042"
+        serial = "JCC-2026-0042"
         self.call("/api/install", {"serial": serial, "room": "403", "bedNo": 2}, "install")
         module = FakeModule(self.port, self.key, serial, packets(SAMPLES / "01_empty" / "uart.bin")[:60], fps=10)
         module.start()
@@ -1415,7 +1431,7 @@ class RecorderTest(ApiHarness):
         super().tearDownClass()
 
     def test_frames_are_kept_around_a_fall_and_replay_to_the_same_alarm(self):
-        serial = "HRS-2026-0050"
+        serial = "JCC-2026-0050"
         fall = packets(SAMPLES / "03_fall" / "uart.bin")
         module = FakeModule(self.port, self.key, serial, fall)
         module.start()
@@ -1467,7 +1483,7 @@ class RecorderTest(ApiHarness):
             self.assertIn("1", states)                                                   # the alarm replays
 
     def test_marks_keep_the_hour_and_go_to_the_events(self):
-        serial = "HRS-2026-0051"
+        serial = "JCC-2026-0051"
         module = FakeModule(self.port, self.key, serial, packets(SAMPLES / "02_occupied" / "uart.bin")[:80], fps=20)
         module.start()
         deadline = time.time() + 10
@@ -1483,7 +1499,7 @@ class RecorderTest(ApiHarness):
         self.assertTrue(any("mark lying still" in why for r in rows for why in r["reasons"]))
         events = self.call(f"/api/events?serial={serial}&from=2026-01-01")[1]
         self.assertIn(("record_mark", "lying still"), [(e["kind"], e["detail"]) for e in events])
-        self.assertEqual(self.call("/api/record/mark", {"serial": "HRS-2026-0999", "note": ""}, "mark")[0], 404)
+        self.assertEqual(self.call("/api/record/mark", {"serial": "JCC-2026-0999", "note": ""}, "mark")[0], 404)
 
     def test_old_hours_are_pruned_unless_kept(self):
         from datetime import datetime
@@ -1491,13 +1507,13 @@ class RecorderTest(ApiHarness):
         root = Path(self.tmp.name) / "prune"
         rec = Recorder(root, 2)
         for name, keep in (("20261201_08", False), ("20261201_09", True), ("20261201_11", False)):
-            folder = root / "HRS-2026-0060" / name
+            folder = root / "JCC-2026-0060" / name
             folder.mkdir(parents=True)
             (folder / "uart.bin").write_bytes(b"x")
             if keep:
                 (folder / "keep.txt").write_text("2026-12-01 09:10:00 fall_suspected\n")
         rec._prune(datetime(2026, 12, 1, 12, 30))
-        left = sorted(p.name for p in (root / "HRS-2026-0060").iterdir())
+        left = sorted(p.name for p in (root / "JCC-2026-0060").iterdir())
         self.assertEqual(left, ["20261201_09", "20261201_11"])
 
 
@@ -1511,14 +1527,14 @@ class StarterProfile(unittest.TestCase):
             d = Path(tmp)
             hub = Hub.__new__(Hub)
             hub.profiles, hub.default_profile, hub.store = d, None, None
-            self.assertIsNone(hub.profile_for("HRS-2026-0009"))
-            (d / "HRS-2026-0001.hrp2").write_bytes(b"a")
-            (d / "HRS-2026-0002.hrp2").write_bytes(b"b")
-            os.utime(d / "HRS-2026-0001.hrp2", (1, 1))
-            self.assertEqual(hub.profile_for("HRS-2026-0009").name, "HRS-2026-0002.hrp2")
+            self.assertIsNone(hub.profile_for("JCC-2026-0009"))
+            (d / "JCC-2026-0001.hrp2").write_bytes(b"a")
+            (d / "JCC-2026-0002.hrp2").write_bytes(b"b")
+            os.utime(d / "JCC-2026-0001.hrp2", (1, 1))
+            self.assertEqual(hub.profile_for("JCC-2026-0009").name, "JCC-2026-0002.hrp2")
             (d / "default.hrp2").write_bytes(b"c")
-            self.assertEqual(hub.profile_for("HRS-2026-0009").name, "default.hrp2")
-            self.assertEqual(hub.profile_for("HRS-2026-0001").name, "HRS-2026-0001.hrp2")  # its own wins
+            self.assertEqual(hub.profile_for("JCC-2026-0009").name, "default.hrp2")
+            self.assertEqual(hub.profile_for("JCC-2026-0001").name, "JCC-2026-0001.hrp2")  # its own wins
 
 
 class Discovery(unittest.TestCase):
@@ -1533,18 +1549,18 @@ class Discovery(unittest.TestCase):
         self.addCleanup(module.close)
         module.settimeout(2)
         module.sendto(b"hello", ("127.0.0.1", responder.port))
-        module.sendto(b"MRHUB? HRS-2026-0001\n", ("127.0.0.1", responder.port))
+        module.sendto(b"MRHUB? JCC-2026-0001\n", ("127.0.0.1", responder.port))
         data, sender = module.recvfrom(64)
         self.assertEqual(data, b"MRHUB 55011\n")
         self.assertEqual(sender[1], responder.port)
         module.settimeout(0.3)
         with self.assertRaises(socket.timeout):
             module.recvfrom(64)  # nothing for the stray datagram
-        module.sendto(b"MRHUB? HRS-2026-0001\n", ("127.0.0.1", responder.port))
+        module.sendto(b"MRHUB? JCC-2026-0001\n", ("127.0.0.1", responder.port))
         module.settimeout(2)
         self.assertEqual(module.recvfrom(64)[0], b"MRHUB 55011\n")
         self.assertEqual(len(logged), 1)  # each module is logged once
-        self.assertIn("HRS-2026-0001", logged[0])
+        self.assertIn("JCC-2026-0001", logged[0])
 
 
 if __name__ == "__main__":

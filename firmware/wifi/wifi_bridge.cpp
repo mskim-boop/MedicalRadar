@@ -527,7 +527,7 @@ void loadSerial() {
     }
     if (!ok) {
         const uint64_t mac = ESP.getEfuseMac();
-        snprintf(serialNo, sizeof(serialNo), "HRS-%02X%02X%02X", unsigned((mac >> 24) & 0xff),
+        snprintf(serialNo, sizeof(serialNo), "JCC-%02X%02X%02X", unsigned((mac >> 24) & 0xff),
                  unsigned((mac >> 32) & 0xff), unsigned((mac >> 40) & 0xff));
     }
 }
@@ -549,8 +549,10 @@ bool storeNvs(const char *ns, const char *key, const char *text, int code) {
     nvs_close(h);
     return status == ESP_OK;
 }
+// Numbered modules are JCC-<year>-<number>; an HRS-... number stored before 2026-12-15 still loads
+// and the hub then stores the JCC number with C:SET_SERIAL.
 bool validSerial(const char *s) {
-    if (strlen(s) != 13 || strncmp(s, "HRS-", 4) || s[8] != '-') return false;
+    if (strlen(s) != 13 || (strncmp(s, "JCC-", 4) && strncmp(s, "HRS-", 4)) || s[8] != '-') return false;
     for (int i : {4, 5, 6, 7, 9, 10, 11, 12})
         if (s[i] < '0' || s[i] > '9') return false;
     return true;

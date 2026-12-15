@@ -19,7 +19,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
-from server import installation_setup
+from server import installation_setup, serials
 STATUS_EVERY_S = 10
 
 clients = []
@@ -28,7 +28,8 @@ last_status = {"line": None}
 last_fall = None
 last_installation = None
 last_serial = None
-SERIAL_FORMAT = re.compile(r"^HRS-(\d{4})-(\d{4})$")
+SERIAL_FORMAT = re.compile(r"^(?:JCC|HRS)-(\d{4})-(\d{4})$")   # HRS = numbered before 2026-12-15
+NEW_SERIAL = re.compile(r"^JCC-\d{4}-\d{4}$")
 REGISTRY = installation_setup.BACKUPS / "hrs_serial_registry.json"
 registry_lock = threading.Lock()
 
@@ -56,9 +57,9 @@ def suggest_serial(mac=None):
     registry = load_registry()
     for serial, owner in registry.items():
         if owner == mac:
-            return serial
+            return serials.canonical(serial)
     used = [int(m[2]) for serial in registry if (m := SERIAL_FORMAT.match(serial)) and m[1] == year]
-    return f"HRS-{year}-{max(used, default=0) + 1:04d}"
+    return f"JCC-{year}-{max(used, default=0) + 1:04d}"
 
 
 class FallDisplay:
@@ -367,8 +368,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("요청 크기가 올바르지 않습니다.")
             self.connection.settimeout(3)
             serial = str(json.loads(self.rfile.read(size)).get("serial", "")).strip()
-            if not SERIAL_FORMAT.match(serial):
-                raise ValueError("시리얼은 HRS-2026-0001 형식이어야 합니다.")
+            if not NEW_SERIAL.match(serial):
+                raise ValueError("시리얼은 JCC-2026-0001 형식이어야 합니다.")
             with clients_lock:
                 current = last_serial
             if not current or not current.get("mac"):
@@ -503,7 +504,7 @@ table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}td{p
 </section>
 <section class="card"><h2>1초 출력 (날짜,시간,시리얼,재실,심박,호흡,낙상)</h2>
  <div id="summaryLines">출력 대기 중</div>
- <form id="serialForm"><p>시리얼 기록 <input name="serial" placeholder="HRS-2026-0001" pattern="HRS-\d{4}-\d{4}" required>
+ <form id="serialForm"><p>시리얼 기록 <input name="serial" placeholder="JCC-2026-0001" pattern="JCC-\d{4}-\d{4}" required>
   <button type="submit">모듈에 기록</button> <span id="serialStatus" class="s" role="status"></span></p></form>
 </section>
 <section class="card"><h2>설치 설정 / 빈방 학습</h2>

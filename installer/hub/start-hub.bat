@@ -1,6 +1,6 @@
 @echo off
 chcp 65001 >nul
-rem MedicalRadar hub: modules connect on TCP 55011, the dashboard API on 8770.
+rem JcomsCare hub: modules connect on TCP 55011, the dashboard API on 8770.
 rem Settings chosen in setup are in hub-args.txt. Restarts itself if it stops.
 rem Only one copy runs: a second start finds logs\hub.lock taken and quits.
 rem Normally started hidden by start-hub-hidden.vbs (Startup), so closing a window cannot stop it.
@@ -8,7 +8,7 @@ cd /d "%~dp0"
 set PYTHONIOENCODING=utf-8
 set HUB_ARGS=
 if exist hub-args.txt set /p HUB_ARGS=<hub-args.txt
-title MedicalRadar hub
+title JcomsCare hub
 if not exist logs mkdir logs
 2>nul (
   9>"logs\hub.lock" call :loop

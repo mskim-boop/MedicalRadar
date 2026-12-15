@@ -105,6 +105,7 @@ class Store:
             self._migrate_v1()
         self.db.executescript(SCHEMA)
         self.db.execute(f"PRAGMA user_version={VERSION}")
+        self._migrate_serials()
 
     def close(self):
         with self.lock:
@@ -153,6 +154,35 @@ class Store:
             db.execute("ROLLBACK")
             raise
         self.migrated_backup = backup
+
+    # ---- HRS-... serials -> JCC-... (serials.py), once ----
+    SERIAL_COLUMNS = ("devices", "installations", "profiles", "measurements", "vitals_packed", "events",
+                      "module_hub", "module_wifi")
+
+    def _migrate_serials(self):
+        db = self.db
+        if not any(db.execute(f"SELECT 1 FROM {t} WHERE serial >= 'HRS-' AND serial < 'HRS.' LIMIT 1").fetchone()
+                   for t in self.SERIAL_COLUMNS):
+            return
+        backup = self.path.with_name(f"{self.path.stem}.hrs-backup-{datetime.now():%Y%m%d-%H%M%S}{self.path.suffix}")
+        target = sqlite3.connect(backup)
+        try:
+            db.backup(target)
+        finally:
+            target.close()
+        db.execute("BEGIN")
+        try:
+            for table in self.SERIAL_COLUMNS:
+                db.execute(f"UPDATE OR IGNORE {table} SET serial = 'JCC-' || substr(serial, 5) "
+                           "WHERE serial >= 'HRS-' AND serial < 'HRS.'")
+            db.execute("INSERT INTO events (serial, ts, kind, detail) SELECT serial, ?, 'serial_renamed', "
+                       "'HRS-' || substr(serial, 5) || ' -> ' || serial FROM devices WHERE serial LIKE 'JCC-%'",
+                       (stamp(),))
+            db.execute("COMMIT")
+        except Exception:
+            db.execute("ROLLBACK")
+            raise
+        self.serials_backup = backup
 
     # ---- helpers (call with the lock held) ----
     def _write(self, sql, rows=None, many=False):

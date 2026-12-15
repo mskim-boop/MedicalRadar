@@ -25,7 +25,7 @@ STATUS_PATTERN = re.compile(r"^HRS_GUI2[ \t]+state=([A-Z][A-Z0-9_]*)(?=[ \t]|$)"
 WATCHDOG_SECONDS = 5.0
 TIME_SYNC_SECONDS = 600.0
 CSV_DIR = Path(r"C:\Users\JCOMS_Lab2\MedicalRadar_backups")
-NEW_SERIAL = re.compile(r"^HRS-\d{4}-\d{4}$")
+NEW_SERIAL = re.compile(r"^JCC-\d{4}-\d{4}$")
 
 
 def local_epoch_ms(now=None):
@@ -114,7 +114,7 @@ class Monitor:
 
     def set_serial(self, serial):
         if not NEW_SERIAL.match(serial):
-            raise ValueError("Serial must look like HRS-2026-0001")
+            raise ValueError("Serial must look like JCC-2026-0001")
         result = command(self.link, f"SET_SERIAL {serial}", timeout=3).decode("ascii", errors="replace").strip()
         if result != serial:
             raise ValueError(f"Unexpected SET_SERIAL reply {result!r}")
@@ -262,7 +262,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     connection = parser.add_mutually_exclusive_group(required=True)
     connection.add_argument("--port", help="Serial port, for example COM3")
-    connection.add_argument("--device", help="HRS USB serial number")
+    connection.add_argument("--device", help="module USB serial number")
     args_group = parser.add_argument_group("dashboard feed")
     args_group.add_argument("--scene-events", action="store_true", help="put immediate scene events on stderr")
     args_group.add_argument("--installation-mode", action="store_true", help="report geometry and allow commissioning")
