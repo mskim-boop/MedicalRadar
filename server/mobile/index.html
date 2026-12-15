@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#edf3f4" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0e191c" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>병상 현황 · MedicalRadar</title>
+  <link rel="manifest" href="/m/manifest.webmanifest">
+  <link rel="icon" href="/m/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/m/icon-192.png">
+  <link rel="stylesheet" href="/m/app.css">
+  <script src="/m/app.js" defer></script>
+</head>
+<body>
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="radar" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><path d="M12 12 20 4"/></symbol>
+  <symbol id="beds-icon" viewBox="0 0 24 24"><path d="M3 5v14m18 0v-5a2 2 0 0 0-2-2H3m0 5h18M7 8h3a2 2 0 0 1 2 2v2H5v-2a2 2 0 0 1 2-2Z"/></symbol>
+  <symbol id="alarm" viewBox="0 0 24 24"><path d="M10.3 4.2 2.8 17.5a1.7 1.7 0 0 0 1.5 2.5h15.4a1.7 1.7 0 0 0 1.5-2.5L13.7 4.2a2 2 0 0 0-3.4 0ZM12 9v4m0 3h.01"/></symbol>
+  <symbol id="heart" viewBox="0 0 24 24"><path d="M3 12h4l3-5 4 10 3-5h4"/></symbol>
+  <symbol id="breath" viewBox="0 0 24 24"><path d="M2 9h12a2.5 2.5 0 1 0-2.5-2.5M2 13h17a2 2 0 1 1-2 2m-13 2h6a2 2 0 1 1-2 2"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+</svg>
+<main>
+  <header class="masthead">
+    <div class="topline">
+      <div class="brand"><span class="brand-mark"><svg aria-hidden="true"><use href="#radar"/></svg></span>MedicalRadar</div>
+      <span class="hub-pill" id="hub-pill" data-state="idle" role="status"><i></i><span id="hub-state">연결 중</span></span>
+    </div>
+    <h1>병상 현황</h1>
+    <p class="intro">병상별 재실 상태와 생체 신호</p>
+  </header>
+
+  <aside class="notice" id="notice" role="status" hidden>
+    <svg aria-hidden="true"><use href="#alarm"/></svg>
+    <div><strong id="notice-title"></strong><p id="notice-detail"></p></div>
+  </aside>
+
+  <section aria-labelledby="beds-title">
+    <header class="section-head">
+      <h2 id="beds-title"><svg aria-hidden="true"><use href="#beds-icon"/></svg> 모니터링 병상 <span id="bed-count"></span></h2>
+      <span id="alerts" class="alert-count" aria-live="polite"></span>
+    </header>
+    <div id="beds" class="bed-list"></div>
+    <p id="empty" class="empty">병상 정보를 불러오는 중입니다.</p>
+  </section>
+
+  <footer class="page-foot">자동 갱신 · 읽기 전용</footer>
+  <noscript><p class="empty">병상 현황을 보려면 브라우저에서 자바스크립트를 켜 주세요.</p></noscript>
+</main>
+<template id="bed-template">
+  <article class="bed">
+    <header class="bed-head">
+      <div><p class="ward"></p><h3></h3></div>
+      <span class="presence"></span>
+    </header>
+    <div class="metrics">
+      <div class="metric"><div class="metric-label"><svg aria-hidden="true"><use href="#heart"/></svg>심박수</div><div class="reading"><strong class="heart"></strong><span class="unit">회/분</span></div></div>
+      <div class="metric"><div class="metric-label"><svg aria-hidden="true"><use href="#breath"/></svg>호흡수</div><div class="reading"><strong class="breath"></strong><span class="unit">회/분</span></div></div>
+    </div>
+    <footer class="bed-foot">
+      <div class="fall"><svg aria-hidden="true"><use href="#alarm"/></svg><span></span></div>
+      <div class="received">
+        <time class="updated"></time>
+        <span class="reception"><i></i><span></span></span>
+      </div>
+    </footer>
+  </article>
+</template>
+</body>
+</html>
