@@ -640,7 +640,10 @@ def build_parser():
                    help="address of the dashboard API (e.g. 192.168.0.4 for dashboards on other PCs)")
     p.add_argument("--raw-hours", type=int, default=6,
                    help="keep the modules' raw frames of the last N hours in <db dir>/raw (hours with a "
-                        "suspected fall are kept until deleted by hand; 0 = no recording)")
+                        "suspected fall are kept for --keep-days days; 0 = no recording)")
+    p.add_argument("--keep-days", type=int, default=7,
+                   help="after N days keep only the per-second heart/breath values (packed per minute) and the "
+                        "events, and delete the raw hours, fall hours too (hub_retention.py; 0 = keep everything)")
     p.add_argument("--api-allow", default="",
                    help="comma-separated IP addresses of other PCs that may use the API (needed with --api-bind)")
     p.add_argument("--api-plain", action="store_true",
@@ -660,6 +663,10 @@ def main(argv=None):
     from hub_record import Recorder
     recorder = Recorder(Path(args.db).resolve().parent / "raw", args.raw_hours) if args.raw_hours > 0 else None
     hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store, recorder=recorder)
+    if args.keep_days > 0:
+        import hub_retention
+        hub_retention.start(store, Path(args.db).resolve().parent / "raw", args.keep_days,
+                            log=lambda text: print(text, flush=True))
     if args.api_port:
         allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
         api = Api(hub, store)
