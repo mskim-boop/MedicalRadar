@@ -379,11 +379,12 @@ class Api:
         if path == "/api/wifi/scan":
             serial = str(body.get("serial", ""))
             with self.hub.lock:
-                dev = self.hub.devices.get(serial)
-            if dev is None:
-                if serial in {d["serial"] for d in self.store.devices()}:
-                    raise ValueError("module is not connected")
+                known = serial in self.hub.devices
+            if not known and serial not in {d["serial"] for d in self.store.devices()}:
                 raise LookupError("unknown module")
+            dev = self.hub.connected(serial)     # between two connections: wait for the module
+            if dev is None:
+                raise ValueError("module is not connected")
             return {"serial": serial, "networks": self.hub.wifi.scan(dev),
                     "at": time.strftime("%Y-%m-%d %H:%M:%S")}
         if path == "/api/wifi":

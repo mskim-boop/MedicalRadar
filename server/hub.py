@@ -42,6 +42,11 @@ from wifi_gateway import (CIPHER, DEFAULT_PORT, ENGINE, FALL_LATCHED, IDENTITY, 
 SHOW_HOLD = 5.0          # a bed keeps its last state this long after its last frame
 LINK_IDLE = 10.0         # a session ends after this long without any data from the module
 HELLO_TIMEOUT = 5.0      # serialStatus must answer within this
+# A dashboard command (Wi-Fi scan, learning, update) that finds its module between two connections
+# waits this long for it to come back instead of failing at once. On site a module drops and
+# reconnects within seconds many times an hour in the daytime (HRS-2026-0003, 2026-12-15 08:45-11:31:
+# 201 disconnects, most back within 5 s), so a press in such a moment was refused as "not connected".
+RECONNECT_WAIT = 15.0
 PRESENCE = {1: "재실", 0: "공실", -1: "판정중"}
 CLEAR_REASON = {2: "presence", 3: "floor_quiet", 4: "standing", 5: "manual"}
 
@@ -58,6 +63,7 @@ class TlsStream:
         self.tls, self.idle, self.lock, self.buffer = tls, idle, threading.Lock(), bytearray()
         self.quiet_until = 0.0   # monotonic time until which silence is expected (Wi-Fi scan)
         self.ended = threading.Event()   # set when the session reading this stream has cleaned up
+        self.accepted = time.monotonic()  # when the module opened this connection
 
     def abort(self):
         """End the session from another thread: its reader sees the connection close."""
@@ -304,11 +310,25 @@ class Hub:
             pass
         return True
 
+    def connected(self, serial, wait=RECONNECT_WAIT):
+        """The module's Device once it has a live session; waits up to [wait] s for a reconnect.
+        A module that has not connected since the hub started is not waited for."""
+        deadline = time.monotonic() + wait
+        while True:
+            with self.lock:
+                dev = self.devices.get(serial)
+            if dev is None:
+                return None
+            if dev.tls is not None:
+                return dev
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.2)
+
     def start_ota(self, serial, path, data=None):
         """Update one module with the image at [path] ([data]: its bytes, already read)."""
-        with self.lock:
-            dev = self.devices.get(serial)
-        if dev is None or dev.tls is None:
+        dev = self.connected(serial)
+        if dev is None:
             raise LookupError("module is not connected")
         if dev.fields.get("proto") != "HRS_OTA_V1":
             raise ValueError("the module's firmware has no wireless update yet; flash it once with a cable")
@@ -346,9 +366,8 @@ class Hub:
     def start_learn(self, serial, geometry=None):
         """Empty-room learning of an installed, connected module (hub_learn.py)."""
         from hub_learn import LearnJob, geometry_of
-        with self.lock:
-            dev = self.devices.get(serial)
-        if dev is None or dev.tls is None:
+        dev = self.connected(serial)
+        if dev is None:
             raise LookupError("module is not connected")
         if dev.ota is not None or dev.learn is not None:
             raise ValueError("an update or a learning run of this module is already running")
@@ -414,15 +433,21 @@ class Hub:
         dev = self.device(serial)
         with dev.send_lock:
             old = dev.tls
-        if old is not None and fields.get("mac") and fields.get("mac") == dev.mac:
+        same_module = old is not None and fields.get("mac") and fields.get("mac") == dev.mac
+        if same_module and stream.accepted < old.accepted:
+            # An older connection attempt of the module answered only now, after a newer one already
+            # took over (2026-12-15: 9 times a stale attempt ended the fresh session and then itself).
+            raise RuntimeError(f"{serial}: an older connection answered late; keeping the newer one")
+        if same_module:
             # The same module reconnects while its old session still waits out LINK_IDLE (the module
             # gave up on a stalled link first). Without this the module is refused for up to 10 s
             # at every reconnect (2026-12-14 13:21-13:36: 180 refusals, 측정 대기 for minutes).
             print(f"{serial} reconnected from {address}; ending its previous session", flush=True)
             old.abort()
-            old.ended.wait(HELLO_TIMEOUT)
+            if not old.ended.wait(HELLO_TIMEOUT):
+                print(f"{serial} previous session did not end in time; replacing it", flush=True)
         with dev.send_lock:
-            if dev.tls is not None:
+            if dev.tls is not None and not (same_module and dev.tls is old):
                 raise RuntimeError(f"{serial} is already connected from {dev.address}; check duplicate serials")
             dev.tls, dev.address, dev.mac = stream, address, fields.get("mac")
             dev.fields = fields
@@ -489,7 +514,12 @@ class Hub:
                     self.broadcast(channel, payload)
         finally:
             with dev.send_lock:
-                dev.tls = None
+                current = dev.tls is stream
+                if current:
+                    dev.tls = None
+            if not current:      # a newer session of the same module took over: leave it alone
+                stream.ended.set()
+                return
             dev.engine_send(b"G")
             if self.recorder is not None:
                 self.recorder.gap(dev, "disconnected")
