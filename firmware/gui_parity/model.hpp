@@ -135,7 +135,7 @@ class Spatial {
     static constexpr uint32_t recent_occupant_frames = 600, still_sleeper_frames = 300;
     uint32_t last_occupied = 0, last_bed_motion = 0;
     bool recent_occupant = false;
-    uint32_t on_bed_frames = 0; // one bit per frame: a point 0.4-1 m over the bed (newest = bit 0)
+    uint32_t on_bed_frames = 0; // one bit per frame: a point 0.3-1 m over the bed (newest = bit 0)
     double margin = 0, floor_power = 0;
     int16_t floor_shape_bp = -1, floor_excess_bp = -1, floor_hot_cells = -1;
     std::array<std::array<IQSample, bins * antennas>, 4> beam_history;

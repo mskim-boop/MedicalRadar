@@ -26,6 +26,12 @@ POST /api/firmware   raw .bin body (Content-Type: application/octet-stream, X-Fi
 POST /api/dashboard  raw release zip (application/octet-stream, X-MedicalRadar-Action: dashboard, X-Note: text,
                       X-Signature: base64 RSA signature by the development PC's key; unsigned builds are refused)
                       keeps it as the latest dashboard build (dashboard_store.py); answers its description
+GET  /api/engine       radar engine builds (hub_engine.py): {"active", "previous", "auto", "latest", "status",
+                      "packages": [...], "history": [...], ...}; active null = the kit's engine
+POST /api/engine/settings {"auto": true|false}   apply new engine builds from GitHub on their own
+POST /api/engine/check    {}                      look for a new engine build now
+POST /api/engine/apply    {"version": "..."}     self-test, then switch every module to that build
+POST /api/engine/rollback {}                      back to the previous build (or the kit's engine)
 GET  /api/dashboard                    latest dashboard build {"version", "sha256", "size", "uploaded", "note", "signature"} or {}
 GET  /api/dashboard/file               the latest build's zip, for dashboards that update themselves
 POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4, "right": 0.4, "front": -1,
@@ -159,6 +165,7 @@ class Api:
         self.hub, self.store = hub, store
         self.firmware_dir = Path(store.path).parent / "firmware"   # uploaded images (POST /api/firmware)
         self.dashboard_dir = Path(store.path).parent / "dashboard"  # dashboard builds (POST /api/dashboard)
+        self.engine = None        # hub_engine.EngineUpdater (set by hub.py)
 
     def connected(self):
         with self.hub.lock:
@@ -271,6 +278,8 @@ class Api:
                     "modules": len(self.store.devices()), "beds": len(self.store.beds())}
         if path == "/api/devices":
             return self.devices()
+        if path == "/api/engine":
+            return self.engine_updater().info()
         if path == "/api/beds":
             return self.beds()
         if path == "/api/installations":
@@ -343,7 +352,20 @@ class Api:
             return {"job": job.status() if job else None, "geometry": geometry}
         raise LookupError("not found")
 
+    def engine_updater(self):
+        if self.engine is None:
+            raise LookupError("engine updates are off on this hub")
+        return self.engine
+
     def post(self, path, body):
+        if path == "/api/engine/settings":
+            return self.engine_updater().set_auto(body.get("auto"))
+        if path == "/api/engine/check":
+            return self.engine_updater().check_now()
+        if path == "/api/engine/apply":
+            return self.engine_updater().start_apply(body.get("version"))
+        if path == "/api/engine/rollback":
+            return self.engine_updater().start_rollback()
         if path == "/api/beds":
             room, bed = bed_of(body)
             active = body.get("active")
