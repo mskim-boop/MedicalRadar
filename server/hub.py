@@ -135,25 +135,52 @@ class Device:
         self.wifi_push = None     # (list id, monotonic time) of a Wi-Fi list sent and not yet answered
         self.wifi_scan = None     # {event, result} of a C:WIFI_SCAN waiting for its answer
         self.hub_push = None      # ("a.b.c.d:port", monotonic time) of a hub address sent, not answered
-        self.engine = subprocess.Popen([str(ENGINE), str(profile)], stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ready = self.engine.stdout.readline().decode("ascii", errors="replace").strip()
-        if not ready.startswith("READY,"):
-            raise RuntimeError(f"{serial} engine failed: {ready}")
-        threading.Thread(target=self.engine_reader, daemon=True, name=f"engine-{serial}").start()
+        self.closing = False
+        self.engine = self.spawn_engine(hub.engine_path())
+        threading.Thread(target=self.engine_reader, args=(self.engine,), daemon=True, name=f"engine-{serial}").start()
 
     # ---- engine ----
+    def spawn_engine(self, exe):
+        engine = subprocess.Popen([str(exe), str(self.profile)], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        ready = engine.stdout.readline().decode("ascii", errors="replace").strip()
+        if not ready.startswith("READY,"):
+            engine.kill()
+            raise RuntimeError(f"{self.serial} engine failed: {ready}")
+        return engine
+
+    def restart_engine(self, exe):
+        """Run this module on [exe] from now on (hub_engine.py); the fall state carries over."""
+        engine = self.spawn_engine(exe)
+        with self.engine_lock:
+            old, self.engine = self.engine, engine
+            engine.stdin.write(b"R" + struct.pack("<I", 1) + bytes([self.fall_code]))
+            engine.stdin.write(b"G" + struct.pack("<I", 0))
+            engine.stdin.flush()
+        threading.Thread(target=self.engine_reader, args=(engine,), daemon=True, name=f"engine-{self.serial}").start()
+        old.kill()
+        for pipe in (old.stdin, old.stdout):
+            try:
+                pipe.close()
+            except OSError:
+                pass      # unflushed input of a dead engine
+
     def engine_send(self, kind, payload=b""):
         with self.engine_lock:
-            self.engine.stdin.write(kind + struct.pack("<I", len(payload)) + payload)
-            self.engine.stdin.flush()
+            try:
+                self.engine.stdin.write(kind + struct.pack("<I", len(payload)) + payload)
+                self.engine.stdin.flush()
+            except OSError:
+                pass          # the engine process stopped: hub_engine.py restarts it within seconds
 
     def restore_fall(self, code):
         self.fall_code = code if 0 <= code <= 5 else FALL_LATCHED
         self.engine_send(b"R", bytes([self.fall_code]))
 
-    def engine_reader(self):
-        for raw in self.engine.stdout:
+    def engine_reader(self, engine):
+        for raw in engine.stdout:
+            if engine is not self.engine:
+                break         # replaced by restart_engine
             line = raw.decode("ascii", errors="replace").strip()
             kind, _, rest = line.partition(",")
             if kind == "BP2":
@@ -230,6 +257,7 @@ class Device:
         return any(push and now - push[1] < PUSH_WAIT for push in (self.wifi_push, self.hub_push))
 
     def close(self):
+        self.closing = True
         self.engine.kill()
 
 
@@ -249,9 +277,24 @@ class Hub:
         self.ota_jobs = {}        # serial -> last OtaJob
         self.learn_jobs = {}      # serial -> last LearnJob
         self.rollout = None       # last hospital-wide update (hub_rollout.py)
+        self.engines = None       # hub_engine.EngineStore: the engine build the modules run (None = the kit's)
         from hub_wifi import WifiSync
         self.wifi = WifiSync(self)
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
+
+    # ---- engine ----
+    def engine_path(self):
+        return self.engines.path() if self.engines is not None else ENGINE
+
+    def switch_engine(self, exe):
+        """Restart every module's engine on [exe] (hub_engine.py checked it first)."""
+        with self.lock:
+            devices = list(self.devices.values())
+        for dev in devices:
+            try:
+                dev.restart_engine(exe)
+            except Exception as error:  # noqa: BLE001 - keep the others going; the watchdog retries
+                print(f"{dev.serial} engine switch failed: {error}", flush=True)
 
     # ---- devices ----
     def rename_files(self):
@@ -674,6 +717,9 @@ def build_parser():
                         "by default they need https:// and the code in <db dir>/api-tls/dashboard-access-code.txt")
     p.add_argument("--discover-port", type=int, default=55012,
                    help="UDP port where modules that lost their hub address ask for one (hub_discovery.py; 0 = off)")
+    p.add_argument("--engine-feed", default="mskim-boop/MedicalRadar",
+                   help="GitHub repository whose releases carry signed engine builds (hub_engine.py; empty = off)")
+    p.add_argument("--engine-interval", type=int, default=600, help="seconds between engine feed checks")
     p.add_argument("--dashboard-feed", default="mskim-boop/jcoms_health_dash",
                    help="GitHub repository whose latest release carries dashboard builds for the dashboards "
                         "to update from (dashboard_feed.py; empty = off)")
@@ -686,6 +732,12 @@ def main(argv=None):
     from hub_record import Recorder
     recorder = Recorder(Path(args.db).resolve().parent / "raw", args.raw_hours) if args.raw_hours > 0 else None
     hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store, recorder=recorder)
+    import hub_engine
+    hub.engines = hub_engine.EngineStore(Path(args.db).resolve().parent / "engine", ENGINE)
+    engine_updater = hub_engine.EngineUpdater(
+        hub, hub.engines, hub_engine.GithubEngineFeed(hub.engines, args.engine_feed) if args.engine_feed else None,
+        interval=args.engine_interval, log=lambda text: print(text, flush=True),
+        raw_root=recorder.root if recorder is not None else None).start()
     if args.keep_days > 0:
         import hub_retention
         hub_retention.start(store, Path(args.db).resolve().parent / "raw", args.keep_days,
@@ -693,6 +745,7 @@ def main(argv=None):
     if args.api_port:
         allow = [a.strip() for a in args.api_allow.split(",") if a.strip()]
         api = Api(hub, store)
+        api.engine = engine_updater
         tls = token = None
         if args.api_bind not in ("127.0.0.1", "::1", "localhost") and not args.api_plain:
             import ssl

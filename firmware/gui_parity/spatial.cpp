@@ -347,8 +347,10 @@ bool Spatial::standing(const uint8_t *points, size_t count) const {
     return false;
 }
 
-// A point 0.4-1 m above the floor over the bed (within 3.5 m, not a learned static cell):
-// someone lying or sitting on the bed. A person who fell is beside the bed, near the floor.
+// A point 0.3-1 m above the floor over the bed (within 3.5 m, not a learned static cell):
+// someone lying or sitting on the bed. A flat sleeper shows at 0.3-0.4 m (JCC-2026-0003,
+// 2026-12-18 10:14-10:21: six false floor falls while the bed beam had lost them); someone on
+// the floor stays below 0.3 m. A person who fell is beside the bed, near the floor.
 // Points beside the bed are not used: furniture reflects there at every height, and a person
 // sitting on the floor after a fall looks like one sitting on a chair.
 bool Spatial::bed_point(const uint8_t *points, size_t count) const {
@@ -377,7 +379,7 @@ bool Spatial::bed_point(const uint8_t *points, size_t count) const {
             for (int c = 0; c < 3; ++c)
                 room[r] += p.rotation[3 * r + c] * q[c];
         if (room[0] >= a[0] && room[0] <= a[1] && room[1] >= a[2] && room[1] <= a[3] &&
-            room[2] >= .4 && room[2] <= 1)
+            room[2] >= .3 && room[2] <= 1)
             return true;
     }
     return false;
@@ -559,7 +561,7 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
     }
     floor_points(points, count, r.floor);
     r.floor.standing = standing(points, count);
-    // Someone on the bed: points 0.4-1 m over the bed in at least half of the last 3 s. The bed
+    // Someone on the bed: points 0.3-1 m over the bed in at least half of the last 3 s. The bed
     // beam can read empty while the person lies there unseen (HRS-2026-0003, 2026-12-12 02:06:
     // such points in 74-100% of frames, 2 false floor falls on their breathing). An empty room
     // has them in under 3% of frames (2026-12-11 14:10-14:30).

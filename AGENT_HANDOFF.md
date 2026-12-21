@@ -33,6 +33,7 @@ python -B validation/verify_wire_guards.py
 python -B validation/verify_server_compat.py
 python -B validation/verify_gui_parity_gaps.py
 python -B validation/verify_installation_setup.py
+python -B validation/verify_engine_update.py
 ```
 
 새 연속 기록 4,658프레임과 기존 비교 대상 천장 2,780프레임의 네 출력이 모두 일치했다. `python -B validation/gui_parity.py verify`는 반올림 전 수치와 벽면 샘플도 비교한다. 과거 미리보기 기준은 `fw/medicalradar-com3-preview-1`에서 재현한다.
