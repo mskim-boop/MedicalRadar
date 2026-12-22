@@ -1,6 +1,11 @@
 #include "model.hpp"
 #include "beam_lags.hpp"
 #include <new>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
 namespace hrs {
 Spatial::Spatial(const Profile &profile)
@@ -535,7 +540,7 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
                 occupied = true; // The same person stirring again: no "measuring" detour.
             if (still_in_bed || (occupied && bed_alive))
                 last_height = frame;
-            if (occupied && frame - last_height <= 30)
+            if (occupied && frame - last_height <= uint32_t(level >= 2 ? 15 : 30))
                 r.presence = 1;
             else {
                 occupied = false;
@@ -569,9 +574,101 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
     const bool someone_on_bed = __builtin_popcount(on_bed_frames & ((1u << 30) - 1)) >= 15;
     const bool floor_enabled = r.presence == 0 && !r.floor.standing && !someone_on_bed;
     r.floor.monitor_empty = floor_enabled;
-    r.fall = hrs_power_update(&alarm, frame, db, floor_enabled, 0, &e);
+    if (level >= 2) {
+        r.fall = fast_update(frame, db, floor_enabled);
+        if (level >= 3) {
+            floor_bits = (floor_bits << 1) | uint32_t(floor_enabled && (r.floor.low_points > 0 || floor_moves()));
+            if (!floor_enabled) l3alerted = false;
+            if (!l3alerted && (floor_bits & 1023u) == 1023u) { r.fall = 1; l3alerted = true; }
+        }
+        if (level >= 4) {
+            const int side = bed_side(points, count);   // -1 no bed point, 0 centre, 1 edge
+            edge_bits = (edge_bits << 1) | uint32_t(side == 1);
+            const uint32_t win = (1u << 30) - 1;
+            if (someone_on_bed && __builtin_popcount(edge_bits & win) >= 20 &&
+                (!edge_any || frame - last_edge > 600)) {
+                r.fall = 1;
+                edge_event = true;
+                edge_any = true;
+                last_edge = frame;
+            }
+        }
+    } else
+        r.fall = hrs_power_update(&alarm, frame, db, floor_enabled, 0, &e);
     r.fall_code = fall_latch.update(r.fall != 0, gap || !available ? -1 : r.presence,
-                                   r.floor, available && updated);
+                                   r.floor, available && updated, edge_event ? 300 : 0);
+    edge_event = false;
     return r;
+}
+} // namespace hrs
+
+namespace hrs {
+static double spread6(const double *v) {
+    double s[6];
+    for (int i = 0; i < 6; ++i) s[i] = v[i];
+    std::sort(s, s + 6);
+    return (s[5] - (s[5] - s[4]) * .5) - (s[1] - (s[1] - s[0]) * .5);
+}
+static bool turns6(const double *v) {
+    bool up = false, down = false;
+    for (int i = 1; i < 6; ++i) {
+        const double d = v[i] - v[i - 1];
+        up |= d >= .04;
+        down |= d <= -.04;
+    }
+    return up && down && spread6(v) >= .125;
+}
+// The floor power test of empty_power_fall.c on half the window: 6 samples over 2.5 s.
+int Spatial::fast_update(uint32_t frame, double db, bool enabled) {
+    if (!enabled) { fcount = fnext = 0; falerted = false; return 0; }
+    if (!std::isfinite(db)) return 0;
+    if (fcount) {
+        const uint32_t gap = frame - ffr[(fnext + 11) % 12];
+        if (!gap || gap > 5) fcount = fnext = 0;
+    }
+    fdb[fnext] = db; ffr[fnext] = frame; fnext = (fnext + 1) % 12;
+    if (fcount < 12) ++fcount;
+    if (fcount < 6) return 0;
+    const unsigned start = (fnext + 12 - 6) % 12;
+    if (frame - ffr[start] < 25) return 0;
+    double v[6];
+    for (int i = 0; i < 6; ++i) v[i] = fdb[(start + i) % 12];
+    const double width = spread6(v);
+    if (falerted) { if (width < .25) falerted = false; return 0; }
+    double limit = .25;
+    if (fcount == 12) {
+        double b[6];
+        for (int i = 0; i < 6; ++i) b[i] = fdb[(fnext + i) % 12];
+        limit = std::max(limit, 1.5 * spread6(b));
+    }
+    if (width < limit || std::fabs(v[1] - v[0]) < .04 || std::fabs(v[5] - v[4]) < .04) return 0;
+    for (int i = 0; i < 4; i += 2)
+        if (std::max(std::fabs(v[i + 1] - v[i]), std::fabs(v[i + 2] - v[i + 1])) < .04) return 0;
+    if (!turns6(v)) return 0;
+    falerted = true;
+    return 1;
+}
+// Mean sideways position of points 0.3-1 m over the bed area (incl. the side margin):
+// -1 none, 1 within 15 cm of a long side or beyond it, 0 nearer the middle.
+int Spatial::bed_side(const uint8_t *points, size_t count) const {
+    if (!p.ceiling) return -1;
+    const auto &a = p.bounds;
+    double sum = 0;
+    int n = 0;
+    for (size_t i = 0; i < count; ++i) {
+        Point q;
+        std::memcpy(q.data(), points + i * sizeof(q), sizeof(q));
+        if (double(q[0]) * q[0] + double(q[1]) * q[1] + double(q[2]) * q[2] > 3.5 * 3.5) continue;
+        Vec3 room = p.origin;
+        for (int r = 0; r < 3; ++r)
+            for (int c = 0; c < 3; ++c) room[r] += p.rotation[3 * r + c] * q[c];
+        if (room[1] < a[2] || room[1] > a[3] || room[2] < .3 || room[2] > 1) continue;
+        if (room[0] < a[0] - a[4] || room[0] > a[1] + a[4]) continue;
+        sum += room[0];
+        ++n;
+    }
+    if (!n) return -1;
+    const double x = sum / n;
+    return x < a[0] + .15 || x > a[1] - .15 ? 1 : 0;
 }
 } // namespace hrs

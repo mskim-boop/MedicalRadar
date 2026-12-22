@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import threading
+import json
 import time
 import zlib
 from datetime import datetime
@@ -136,6 +137,7 @@ class Device:
         self.wifi_scan = None     # {event, result} of a C:WIFI_SCAN waiting for its answer
         self.hub_push = None      # ("a.b.c.d:port", monotonic time) of a hub address sent, not answered
         self.closing = False
+        self.engine_level = 1     # fall sensitivity the engine confirmed (LEVEL line)
         self.engine = self.spawn_engine(hub.engine_path())
         threading.Thread(target=self.engine_reader, args=(self.engine,), daemon=True, name=f"engine-{serial}").start()
 
@@ -147,6 +149,9 @@ class Device:
         if not ready.startswith("READY,"):
             engine.kill()
             raise RuntimeError(f"{self.serial} engine failed: {ready}")
+        if self.hub.fall_level != 1:   # level 1 is every engine's default (older engines know no 'L')
+            engine.stdin.write(b"L" + struct.pack("<I", 1) + bytes([self.hub.fall_level]))
+            engine.stdin.flush()
         return engine
 
     def restart_engine(self, exe):
@@ -195,6 +200,8 @@ class Device:
                 self.hub.legacy_line(self, line)
             elif kind == "FC":
                 self.fall_changed(int(rest))
+            elif kind == "LEVEL":
+                self.engine_level = int(rest)   # the engine took the fall sensitivity
             elif kind == "ACK":
                 for waiter in self.ack_waiters:
                     waiter.put(rest)
@@ -278,6 +285,8 @@ class Hub:
         self.learn_jobs = {}      # serial -> last LearnJob
         self.rollout = None       # last hospital-wide update (hub_rollout.py)
         self.engines = None       # hub_engine.EngineStore: the engine build the modules run (None = the kit's)
+        self.fall_level = 1       # fall sensitivity 1-4 for every module (전체 설정; live.cpp 'L')
+        self.fall_level_file = None
         from hub_wifi import WifiSync
         self.wifi = WifiSync(self)
         threading.Thread(target=self.tick_loop, daemon=True, name="tick").start()
@@ -285,6 +294,30 @@ class Hub:
     # ---- engine ----
     def engine_path(self):
         return self.engines.path() if self.engines is not None else ENGINE
+
+    def load_fall_level(self, path):
+        self.fall_level_file = Path(path)
+        try:
+            level = int(json.loads(self.fall_level_file.read_text(encoding="utf-8"))["level"])
+            self.fall_level = level if 1 <= level <= 4 else 1
+        except (OSError, ValueError, KeyError, TypeError):
+            self.fall_level = 1
+
+    def set_fall_level(self, level):
+        """Fall sensitivity for every module from now on (dashboard 전체 설정), kept across restarts."""
+        if isinstance(level, bool) or not isinstance(level, int) or not 1 <= level <= 4:
+            raise ValueError("level must be 1, 2, 3 or 4")
+        self.fall_level = level
+        if self.fall_level_file is not None:
+            part = self.fall_level_file.with_suffix(".part")
+            part.write_text(json.dumps({"level": level}), encoding="utf-8")
+            part.replace(self.fall_level_file)
+        with self.lock:
+            devices = list(self.devices.values())
+        for dev in devices:
+            dev.engine_send(b"L", bytes([level]))
+        print(f"{datetime.now():%H:%M:%S} fall sensitivity {level}", flush=True)
+        return {"level": level}
 
     def switch_engine(self, exe):
         """Restart every module's engine on [exe] (hub_engine.py checked it first)."""
@@ -734,6 +767,7 @@ def main(argv=None):
     hub = Hub(args.profiles, args.default_profile, args.legacy_serial, store=store, recorder=recorder)
     import hub_engine
     hub.engines = hub_engine.EngineStore(Path(args.db).resolve().parent / "engine", ENGINE)
+    hub.load_fall_level(Path(args.db).resolve().parent / "fall-level.json")
     engine_updater = hub_engine.EngineUpdater(
         hub, hub.engines, hub_engine.GithubEngineFeed(hub.engines, args.engine_feed) if args.engine_feed else None,
         interval=args.engine_interval, log=lambda text: print(text, flush=True),

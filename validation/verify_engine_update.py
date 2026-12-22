@@ -268,6 +268,35 @@ class SwitchTest(unittest.TestCase):
         self.assertEqual(self.store.state()["active"], "bed03")
         self.assertEqual(self.store.state()["history"][-1]["why"], "auto")
 
+    def test_fall_level_reaches_every_engine_and_is_kept(self):
+        path = Path(self.tmp.name) / "fall-level.json"
+        self.hub.load_fall_level(path)
+        self.assertEqual(self.hub.fall_level, 1)
+        for bad in (0, 5, "2", True, None):
+            with self.assertRaises(ValueError):
+                self.hub.set_fall_level(bad)
+        self.assertEqual(self.hub.set_fall_level(3), {"level": 3})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and any(d.engine_level != 3 for d in self.hub.devices.values()):
+            time.sleep(.1)
+        self.assertEqual({d.engine_level for d in self.hub.devices.values()}, {3})
+        # a restarted engine (engine update, watchdog) gets the level again
+        dev = next(iter(self.hub.devices.values()))
+        dev.engine_level = 0
+        dev.restart_engine(hubmod.ENGINE)
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and dev.engine_level != 3:
+            time.sleep(.1)
+        self.assertEqual(dev.engine_level, 3)
+        frames = dev.frames
+        time.sleep(2)
+        self.assertGreater(dev.frames, frames)
+        other = hubmod.Hub(Path(self.tmp.name) / "profiles", PROFILE, store=Store())
+        other.load_fall_level(path)
+        self.assertEqual(other.fall_level, 3)
+        self.hub.set_fall_level(1)
+        self.assertEqual(json.loads(path.read_text())["level"], 1)
+
     def test_dashboard_api(self):
         self.add("bed03")
         store = Store()
@@ -302,6 +331,10 @@ class SwitchTest(unittest.TestCase):
             self.assertEqual(call("/api/engine")[1]["active"], "bed03")
             self.assertEqual(call("/api/engine")[1]["status"]["state"], "watching")
             self.assertEqual(call("/api/engine/rollback", {})[0], 200)
+            self.assertEqual(call("/api/fall-level"), (200, {"level": 1}))
+            self.assertEqual(call("/api/fall-level", {"level": 2}), (200, {"level": 2}))
+            self.assertEqual(call("/api/fall-level", {"level": 9})[0], 400)
+            self.assertEqual(call("/api/fall-level"), (200, {"level": 2}))
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline and call("/api/engine")[1]["active"] is not None:
                 time.sleep(.3)
