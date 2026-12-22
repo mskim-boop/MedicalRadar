@@ -93,16 +93,20 @@ enum FallCode : uint8_t { fall_normal = 0, fall_latched = 1, fall_cleared_presen
 struct FallLatch {
     static constexpr uint8_t standing_window = 120, standing_needed = 3;
     uint8_t code = fall_normal, quiet_maps = 0, since_event = standing_window, standing_frames = 0;
+    uint16_t keep = 0; // frames a side-of-bed alarm (sensitivity 4) stays up although the bed is occupied
     void break_evidence() { quiet_maps = 0; }
     void restore(uint8_t saved) {
         code = saved;
+        keep = 0;
         break_evidence();
         since_event = standing_window;
         standing_frames = 0;
     }
-    uint8_t update(bool event, int presence, const FloorReading &floor, bool map_updated) {
-        if (event) { restore(fall_latched); since_event = 0; return code; }
+    uint8_t update(bool event, int presence, const FloorReading &floor, bool map_updated,
+                   uint16_t keep_frames = 0) {
+        if (event) { restore(fall_latched); since_event = 0; keep = keep_frames; return code; }
         if (code != fall_latched) return code;
+        if (keep) { --keep; return code; }
         if (since_event < standing_window) {
             ++since_event;
             if (floor.standing && ++standing_frames == standing_needed) {
@@ -156,6 +160,22 @@ class Spatial {
     HrsEmptyPower alarm{};
     FloorTrace floor_trace{};
     FallLatch fall_latch{};
+    // Fall sensitivity, set per bed by the hub ('L' record; 1 = the validated detector).
+    // 2: the bed reads empty after 1.5 s (not 3 s) and the floor test uses 2.5 s (not 5 s).
+    // 3: 2 + someone at floor level beside the bed for 1 s (low points or floor-bin motion).
+    // 4: 3 + someone lying at a long side of the bed (mean position within 15 cm of the side
+    //    in 20 of 3 s of frames) also raises a fall, at most once a minute.
+    // Levels 2-4 were made for demonstrations: on 36 recorded site hours level 1 raised 52
+    // falls, level 2 61, level 3 106, and level 4 a side alarm about every minute of sleep.
+    int level = 1;
+    double fdb[12]{};
+    uint32_t ffr[12]{};
+    uint8_t fnext = 0, fcount = 0;
+    bool falerted = false, l3alerted = false;
+    uint32_t floor_bits = 0, edge_bits = 0, last_edge = 0;
+    bool edge_any = false, edge_event = false;
+    int fast_update(uint32_t, double, bool);
+    int bed_side(const uint8_t *, size_t) const;
     bool bed_motion() const;
     bool bed_reflects() const;
     bool floor_moves() const;
@@ -173,6 +193,8 @@ class Spatial {
     bool initialized() const { return p.raised.size == 0 || bool(raised); }
     SpatialResult step(uint32_t, const IQ *, const uint8_t *, size_t);
     void restore_fall(uint8_t code) { fall_latch.restore(code); }
+    void set_fall_level(int value) { level = value < 1 ? 1 : value > 4 ? 4 : value; }
+    int fall_level() const { return level; }
     uint8_t fall_code() const { return fall_latch.code; }
     void break_stream();
     // The hub saw a lost transport record. Decide at the next frame: a short frame gap is

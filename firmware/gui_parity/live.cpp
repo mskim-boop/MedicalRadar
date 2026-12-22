@@ -4,7 +4,7 @@
 // stdin records: type(1) length(u32 LE) payload
 //   'P' TI packet   'G' stream gap: the next frame number decides (a short gap keeps
 //       occupancy and vital signs, a long or backwards one resets spatial + vitals)
-//   'R' restore fall code (1 byte)   'A' FALL_ACK
+//   'R' restore fall code (1 byte)   'A' FALL_ACK   'L' fall sensitivity 1-4 (1 byte; answers LEVEL,<n>)
 // stdout lines (no CRC; the gateway frames them): BP2,... / BV2,... / ACK,<result> / ERR,<text>
 #include "processor.hpp"
 #include <cstdio>
@@ -84,6 +84,13 @@ int main(int argc, char **argv) {
             break;
         case 'R':
             if (n == 1 && payload[0] <= fall_cleared_manual) monitor->restore_fall(payload[0]);
+            break;
+        case 'L':
+            if (n == 1 && payload[0] >= 1 && payload[0] <= 4) {
+                monitor->set_fall_level(payload[0]);
+                std::printf("LEVEL,%u\n", unsigned(payload[0]));
+            } else
+                std::printf("ERR,BAD_LEVEL\n");
             break;
         case 'A':
             if (monitor->fall_code() != fall_latched) std::printf("ACK,NOT_LATCHED\n");

@@ -38,6 +38,7 @@ class Processor {
     void reset_spatial() { spatial->break_stream(); }
     void soft_break() { spatial->soft_break(); vitals->soft_break(); }
     void restore_fall(uint8_t code) { spatial->restore_fall(code); }
+    void set_fall_level(int level) { spatial->set_fall_level(level); }
     uint8_t fall_code() const { return spatial->fall_code(); }
     void reset_vitals(bool clear_metrics) {
         vitals->break_stream();

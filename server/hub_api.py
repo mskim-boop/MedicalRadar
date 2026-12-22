@@ -32,6 +32,8 @@ POST /api/engine/settings {"auto": true|false}   apply new engine builds from Gi
 POST /api/engine/check    {}                      look for a new engine build now
 POST /api/engine/apply    {"version": "..."}     self-test, then switch every module to that build
 POST /api/engine/rollback {}                      back to the previous build (or the kit's engine)
+GET  /api/fall-level   {"level": 1-4} fall sensitivity of every module (1 = the validated detector)
+POST /api/fall-level {"level": 1-4}               set it (전체 설정); kept in <db dir>/fall-level.json
 GET  /api/dashboard                    latest dashboard build {"version", "sha256", "size", "uploaded", "note", "signature"} or {}
 GET  /api/dashboard/file               the latest build's zip, for dashboards that update themselves
 POST /api/learn      {"serial": "...", "geometry": {"height": 2.9, "left": -0.4, "right": 0.4, "front": -1,
@@ -280,6 +282,8 @@ class Api:
             return self.devices()
         if path == "/api/engine":
             return self.engine_updater().info()
+        if path == "/api/fall-level":
+            return {"level": self.hub.fall_level}
         if path == "/api/beds":
             return self.beds()
         if path == "/api/installations":
@@ -358,6 +362,8 @@ class Api:
         return self.engine
 
     def post(self, path, body):
+        if path == "/api/fall-level":
+            return self.hub.set_fall_level(body.get("level"))
         if path == "/api/engine/settings":
             return self.engine_updater().set_auto(body.get("auto"))
         if path == "/api/engine/check":
