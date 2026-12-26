@@ -140,6 +140,12 @@ class Spatial {
     uint32_t last_occupied = 0, last_bed_motion = 0;
     bool recent_occupant = false;
     uint32_t on_bed_frames = 0; // one bit per frame: a point 0.3-1 m over the bed (newest = bit 0)
+    // One bit per frame: a point at floor level (-0.25 to 0.5 m) anywhere off the bed. A floor
+    // fall of a ceiling sensor needs such points in 10 of the last 3 s of frames; a floor alarm
+    // without them waits up to 5 s for them. JCC-2026-0003 2026-12-25 09:41:22: the patient got up
+    // and walked off, the floor power swung with no floor-level point for 30 s, a false fall.
+    uint32_t floor_low_frames = 0, fall_wait_since = 0;
+    bool fall_waiting = false;
     double margin = 0, floor_power = 0;
     int16_t floor_shape_bp = -1, floor_excess_bp = -1, floor_hot_cells = -1;
     std::array<std::array<IQSample, bins * antennas>, 4> beam_history;
@@ -180,6 +186,7 @@ class Spatial {
     bool bed_reflects() const;
     bool floor_moves() const;
     bool bed_point(const uint8_t *, size_t) const;
+    bool floor_level_point(const uint8_t *, size_t) const;
     void classify(const IQ &);
     void accumulate_map(const IQ &);
     bool compute_local(uint32_t);

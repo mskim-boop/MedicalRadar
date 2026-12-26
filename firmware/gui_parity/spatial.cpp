@@ -390,6 +390,22 @@ bool Spatial::bed_point(const uint8_t *points, size_t count) const {
     return false;
 }
 
+bool Spatial::floor_level_point(const uint8_t *points, size_t count) const {
+    const auto &a = p.bounds;
+    for (size_t i = 0; points && i < count; ++i) {
+        Point q;
+        std::memcpy(q.data(), points + i * sizeof(q), sizeof(q));
+        const double sq = double(q[0])*q[0] + double(q[1])*q[1] + double(q[2])*q[2];
+        if (!(sq <= 3.5*3.5)) continue;
+        Vec3 room = p.origin;
+        for (int j = 0; j < 3; ++j)
+            for (int k = 0; k < 3; ++k) room[j] += p.rotation[3*j+k] * q[k];
+        const bool over_bed = room[0] >= a[0] && room[0] <= a[1] && room[1] >= a[2] && room[1] <= a[3];
+        if (!over_bed && room[2] >= -.25 && room[2] <= .50) return true;
+    }
+    return false;
+}
+
 void Spatial::floor_points(const uint8_t *points, size_t count, FloorReading &reading) const {
     const auto &bounds = p.bounds;
     for (size_t i = 0; i < count; ++i) {
@@ -595,6 +611,18 @@ SpatialResult Spatial::step(uint32_t frame, const IQ *iq, const uint8_t *points,
         }
     } else
         r.fall = hrs_power_update(&alarm, frame, db, floor_enabled, 0, &e);
+    floor_low_frames = (floor_low_frames << 1) | uint32_t(floor_level_point(points, count));
+    if (p.ceiling && !edge_event) {
+        const bool someone_low = __builtin_popcount(floor_low_frames & ((1u << 30) - 1)) >= 10;
+        if (r.fall && !someone_low) {
+            if (!fall_waiting) fall_wait_since = frame;
+            fall_waiting = true;
+            r.fall = 0;
+        } else if (fall_waiting && someone_low) {
+            r.fall = 1;
+        }
+        if (r.fall || !floor_enabled || frame - fall_wait_since > 50) fall_waiting = false;
+    }
     r.fall_code = fall_latch.update(r.fall != 0, gap || !available ? -1 : r.presence,
                                    r.floor, available && updated, edge_event ? 300 : 0);
     edge_event = false;
